@@ -16,9 +16,22 @@ try:
 except ImportError:
     HAS_TRITON = False
 
+try:
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    _HAS_TENSOR_DESCRIPTOR = True
+except ImportError:
+    _HAS_TENSOR_DESCRIPTOR = False
+
 
 def can_use_triton(tensor: Tensor) -> bool:
     return HAS_TRITON and tensor.is_cuda
+
+
+def can_use_tma(tensor: Tensor) -> bool:
+    if not (HAS_TRITON and _HAS_TENSOR_DESCRIPTOR and tensor.is_cuda):
+        return False
+    return torch.cuda.get_device_capability(tensor.device)[0] >= 9
 
 
 def can_use_triton_mm(x: Tensor, weight: Tensor) -> bool:
@@ -860,6 +873,376 @@ if HAS_TRITON:
             yn = (yf * rstd2[:, None] * next_w[None, :]).to(out_norm_ptr.dtype.element_ty)
             tl.store(out_norm_ptr + out_row[:, None] * D + offs_n[None, :], yn)
 
+    def _tma_mm_pre_hook(nargs):
+        nargs["x_desc"].block_shape = [nargs["BLOCK_M"], nargs["BLOCK_K"]]
+        nargs["w_desc"].block_shape = [nargs["BLOCK_N"], nargs["BLOCK_K"]]
+        nargs["out_desc"].block_shape = [nargs["BLOCK_M"], nargs["BLOCK_N"]]
+
+    def _tma_qkv_pre_hook(nargs):
+        nargs["x_desc"].block_shape = [nargs["BLOCK_M"], nargs["BLOCK_K"]]
+        nargs["w_desc"].block_shape = [2 * nargs["HEAD_DIM"], nargs["BLOCK_K"]]
+
+    def _tma_rc_pre_hook(nargs):
+        nargs["x_desc"].block_shape = [nargs["BLOCK_M"], nargs["BLOCK_K"]]
+        nargs["w_desc"].block_shape = [nargs["D"], nargs["BLOCK_K"]]
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=3, num_warps=4, pre_hook=_tma_mm_pre_hook),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=4, pre_hook=_tma_mm_pre_hook),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=4, num_warps=8, pre_hook=_tma_mm_pre_hook),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=8, pre_hook=_tma_mm_pre_hook),
+        ],
+        key=["M", "N", "K"],
+    )
+    @triton.jit
+    def _tma_linear_gelu_kernel(
+        x_desc,
+        w_desc,
+        b_ptr,
+        out_desc,
+        M,
+        N,
+        K,
+        OUT_DTYPE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Blackwell/Hopper TMA GEMM + Bias + exact erf GELU."""
+        pid = tl.program_id(0)
+        num_pid_m = M // BLOCK_M
+        num_pid_n = N // BLOCK_N
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        m0 = pid_m * BLOCK_M
+        n0 = pid_n * BLOCK_N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(0, K, BLOCK_K):
+            a = x_desc.load([m0, k])
+            b = w_desc.load([n0, k])
+            acc = tl.dot(a, b.T, acc)
+
+        bias = tl.load(b_ptr + n0 + tl.arange(0, BLOCK_N)).to(tl.float32)
+        acc = acc + bias[None, :]
+        gelu = 0.5 * acc * (1.0 + tl.math.erf(acc * 0.7071067811865476))
+        out_desc.store([m0, n0], gelu.to(OUT_DTYPE))
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=3, num_warps=4, pre_hook=_tma_qkv_pre_hook),
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=4, pre_hook=_tma_qkv_pre_hook),
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=8, pre_hook=_tma_qkv_pre_hook),
+        ],
+        key=["M", "K", "H"],
+    )
+    @triton.jit
+    def _tma_qkv_gate_linear_rope_split_kernel(
+        x_desc,
+        w_desc,
+        gw_ptr,
+        gb_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        gate_ptr,
+        M,
+        S,
+        K,
+        stride_gwn,
+        stride_gwk,
+        stride_ob,
+        stride_oh,
+        stride_os,
+        stride_gm,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        GATE_N: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Blackwell/Hopper TMA 2-head QKV GEMM + fp32 RoPE + Split + L2-hot Gate GEMM."""
+        pid = tl.program_id(0)
+        num_pid_m = M // BLOCK_M
+        n_qkv_tiles = (3 * H) // 2
+        num_pid_n = n_qkv_tiles + 1
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        m0 = pid_m * BLOCK_M
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+
+        if pid_n == n_qkv_tiles:
+            offs_g = tl.arange(0, GATE_N)
+            mask_g = offs_g < H
+            offs_k = tl.arange(0, BLOCK_K)
+            gw_ptrs = gw_ptr + offs_k[:, None] * stride_gwk + offs_g[None, :] * stride_gwn
+            g_acc = tl.zeros((BLOCK_M, GATE_N), dtype=tl.float32)
+            for k in range(0, K, BLOCK_K):
+                a = x_desc.load([m0, k])
+                b = tl.load(gw_ptrs, mask=mask_g[None, :], other=0.0)
+                g_acc = tl.dot(a, b, g_acc)
+                gw_ptrs += BLOCK_K * stride_gwk
+            gb = tl.load(gb_ptr + offs_g, mask=mask_g, other=0.0).to(tl.float32)
+            tl.store(
+                gate_ptr + offs_m[:, None] * stride_gm + offs_g[None, :],
+                (g_acc + gb[None, :]).to(gate_ptr.dtype.element_ty),
+                mask=mask_g[None, :],
+            )
+            return
+
+        BLOCK_N: tl.constexpr = 2 * HEAD_DIM
+        n0 = pid_n * BLOCK_N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(0, K, BLOCK_K):
+            a = x_desc.load([m0, k])
+            b = w_desc.load([n0, k])
+            acc = tl.dot(a, b.T, acc)
+
+        b_idx = offs_m // S
+        s_idx = offs_m % S
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_h2 = tl.arange(0, 2)
+        half_tiles: tl.constexpr = H // 2
+
+        if pid_n < 2 * half_tiles:
+            offs_half = tl.arange(0, HALF_DIM)
+            cs_offs = s_idx[:, None] * HALF_DIM + offs_half[None, :]
+            cos = tl.load(cos_ptr + cs_offs)[:, None, :]
+            sin = tl.load(sin_ptr + cs_offs)[:, None, :]
+            a0, a1 = tl.split(tl.reshape(acc, (BLOCK_M, 2, HALF_DIM, 2)))
+            acc3d = tl.reshape(tl.join(a0 * cos - a1 * sin, a0 * sin + a1 * cos), (BLOCK_M, 2, HEAD_DIM))
+        else:
+            acc3d = tl.reshape(acc, (BLOCK_M, 2, HEAD_DIM))
+
+        out = acc3d.to(q_ptr.dtype.element_ty)
+        if pid_n < half_tiles:
+            h0 = pid_n * 2
+            tl.store(
+                q_ptr
+                + b_idx[:, None, None] * stride_ob
+                + (h0 + offs_h2[None, :, None]) * stride_oh
+                + s_idx[:, None, None] * stride_os
+                + offs_d[None, None, :],
+                out,
+            )
+        elif pid_n < 2 * half_tiles:
+            h0 = (pid_n - half_tiles) * 2
+            tl.store(
+                k_ptr
+                + b_idx[:, None, None] * stride_ob
+                + (h0 + offs_h2[None, :, None]) * stride_oh
+                + s_idx[:, None, None] * stride_os
+                + offs_d[None, None, :],
+                out,
+            )
+        else:
+            h0 = (pid_n - 2 * half_tiles) * 2
+            tl.store(
+                v_ptr
+                + b_idx[:, None, None] * stride_ob
+                + (h0 + offs_h2[None, :, None]) * stride_oh
+                + s_idx[:, None, None] * stride_os
+                + offs_d[None, None, :],
+                out,
+            )
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_stages=3, num_warps=8, pre_hook=_tma_rc_pre_hook),
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_stages=3, num_warps=8, pre_hook=_tma_rc_pre_hook),
+        ],
+        key=["M", "K", "D"],
+    )
+    @triton.jit
+    def _tma_rc_linear_add_rmsnorm_kernel(
+        x_desc,
+        w_desc,
+        res_ptr,
+        nw_ptr,
+        sum_out_ptr,
+        norm_out_ptr,
+        M,
+        K,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Blackwell/Hopper TMA Row-complete GEMM + Residual Add + RMSNorm."""
+        pid_m = tl.program_id(0)
+        m0 = pid_m * BLOCK_M
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, D)
+
+        acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+        for k in range(0, K, BLOCK_K):
+            a = x_desc.load([m0, k])
+            b = w_desc.load([0, k])
+            acc = tl.dot(a, b.T, acc)
+
+        res = tl.load(res_ptr + offs_m[:, None] * D + offs_n[None, :]).to(tl.float32)
+        s = (acc + res).to(sum_out_ptr.dtype.element_ty)
+        tl.store(sum_out_ptr + offs_m[:, None] * D + offs_n[None, :], s)
+
+        sf = s.to(tl.float32)
+        nw = tl.load(nw_ptr + offs_n).to(tl.float32)
+        rstd = tl.math.rsqrt(tl.sum(sf * sf, axis=1) / D + EPS)
+        yn = (sf * rstd[:, None] * nw[None, :]).to(norm_out_ptr.dtype.element_ty)
+        tl.store(norm_out_ptr + offs_m[:, None] * D + offs_n[None, :], yn)
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_stages=3, num_warps=8, pre_hook=_tma_rc_pre_hook),
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_stages=3, num_warps=8, pre_hook=_tma_rc_pre_hook),
+        ],
+        key=["M", "K", "D"],
+    )
+    @triton.jit
+    def _tma_rc_ffn_out_transpose_kernel(
+        x_desc,
+        w_desc,
+        b_ptr,
+        res_ptr,
+        post_w_ptr,
+        next_w_ptr,
+        out_ptr,
+        out_norm_ptr,
+        M,
+        K,
+        N_DIM,
+        F_DIM,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        WRITE_NEXT_NORM: tl.constexpr,
+    ):
+        """Blackwell/Hopper TMA Row-complete FFN Out GEMM + Bias + Res + PostNorm + Transpose + optional NextNorm."""
+        pid_m = tl.program_id(0)
+        m0 = pid_m * BLOCK_M
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, D)
+
+        acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+        for k in range(0, K, BLOCK_K):
+            a = x_desc.load([m0, k])
+            b = w_desc.load([0, k])
+            acc = tl.dot(a, b.T, acc)
+
+        bias = tl.load(b_ptr + offs_n).to(tl.float32)
+        res = tl.load(res_ptr + offs_m[:, None] * D + offs_n[None, :]).to(tl.float32)
+        s = (acc + bias[None, :] + res).to(out_ptr.dtype.element_ty).to(tl.float32)
+
+        post_w = tl.load(post_w_ptr + offs_n).to(tl.float32)
+        rstd1 = tl.math.rsqrt(tl.sum(s * s, axis=1) / D + EPS)
+        y = (s * rstd1[:, None] * post_w[None, :]).to(out_ptr.dtype.element_ty)
+
+        f = offs_m % F_DIM
+        bn = offs_m // F_DIM
+        n = bn % N_DIM
+        b_idx = bn // N_DIM
+        out_row = (b_idx * F_DIM + f) * N_DIM + n
+
+        tl.store(out_ptr + out_row[:, None] * D + offs_n[None, :], y)
+
+        if WRITE_NEXT_NORM:
+            yf = y.to(tl.float32)
+            next_w = tl.load(next_w_ptr + offs_n).to(tl.float32)
+            rstd2 = tl.math.rsqrt(tl.sum(yf * yf, axis=1) / D + EPS)
+            yn = (yf * rstd2[:, None] * next_w[None, :]).to(out_norm_ptr.dtype.element_ty)
+            tl.store(out_norm_ptr + out_row[:, None] * D + offs_n[None, :], yn)
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_stages=3, num_warps=8, pre_hook=_tma_rc_pre_hook),
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_stages=3, num_warps=8, pre_hook=_tma_rc_pre_hook),
+        ],
+        key=["M", "K", "D"],
+    )
+    @triton.jit
+    def _tma_rc_ffn_out_add_adapter_transpose_kernel(
+        x_desc,
+        w_desc,
+        b_ptr,
+        res_ptr,
+        post_w_ptr,
+        adapter_ptr,
+        next_w_ptr,
+        out_ptr,
+        out_norm_ptr,
+        M,
+        K,
+        F_DIM,
+        N_DIM,
+        ADAPTER_F,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        DO_TRANSPOSE: tl.constexpr,
+        WRITE_NEXT_NORM: tl.constexpr,
+    ):
+        """Blackwell/Hopper TMA Row-complete FFN Out GEMM + Bias + Res + PostNorm + Adapter + Transpose + NextNorm."""
+        pid_m = tl.program_id(0)
+        m0 = pid_m * BLOCK_M
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, D)
+
+        acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+        for k in range(0, K, BLOCK_K):
+            a = x_desc.load([m0, k])
+            b = w_desc.load([0, k])
+            acc = tl.dot(a, b.T, acc)
+
+        bias = tl.load(b_ptr + offs_n).to(tl.float32)
+        res = tl.load(res_ptr + offs_m[:, None] * D + offs_n[None, :]).to(tl.float32)
+        s = (acc + bias[None, :] + res).to(out_ptr.dtype.element_ty).to(tl.float32)
+
+        post_w = tl.load(post_w_ptr + offs_n).to(tl.float32)
+        rstd1 = tl.math.rsqrt(tl.sum(s * s, axis=1) / D + EPS)
+        y_norm = (s * rstd1[:, None] * post_w[None, :]).to(out_ptr.dtype.element_ty)
+
+        n = offs_m % N_DIM
+        bf = offs_m // N_DIM
+        f = bf % F_DIM
+        b_idx = bf // F_DIM
+
+        mask_ad = f < ADAPTER_F
+        ad_row = b_idx * ADAPTER_F + f
+        ad = tl.load(adapter_ptr + ad_row[:, None] * D + offs_n[None, :], mask=mask_ad[:, None], other=0.0).to(
+            tl.float32
+        )
+        y = (y_norm.to(tl.float32) + ad).to(out_ptr.dtype.element_ty)
+
+        if DO_TRANSPOSE:
+            out_row = (b_idx * N_DIM + n) * F_DIM + f
+        else:
+            out_row = offs_m
+
+        tl.store(out_ptr + out_row[:, None] * D + offs_n[None, :], y)
+
+        if WRITE_NEXT_NORM:
+            yf = y.to(tl.float32)
+            next_w = tl.load(next_w_ptr + offs_n).to(tl.float32)
+            rstd2 = tl.math.rsqrt(tl.sum(yf * yf, axis=1) / D + EPS)
+            yn = (yf * rstd2[:, None] * next_w[None, :]).to(out_norm_ptr.dtype.element_ty)
+            tl.store(out_norm_ptr + out_row[:, None] * D + offs_n[None, :], yn)
+
     @triton.jit
     def _swiglu_kernel(
         x_ptr,
@@ -1113,6 +1496,35 @@ def triton_qkv_gate_linear_rope_split(
     n_tiles = (3 * heads) // 2 + 1
     gate_n = max(16, triton.next_power_of_2(heads))
     grid = lambda meta: ((M // meta["BLOCK_M"]) * n_tiles,)
+    if can_use_tma(x) and qkv_weight.is_contiguous():
+        xd = TensorDescriptor.from_tensor(x_2d, [128, 32])
+        wd = TensorDescriptor.from_tensor(qkv_weight, [2 * head_dim, 32])
+        _tma_qkv_gate_linear_rope_split_kernel[grid](
+            xd,
+            wd,
+            gate_weight,
+            gate_bias,
+            cos,
+            sin,
+            q,
+            k,
+            v,
+            gate_2d,
+            M,
+            S,
+            K,
+            gate_weight.stride(0),
+            gate_weight.stride(1),
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            gate_2d.stride(0),
+            H=heads,
+            HEAD_DIM=head_dim,
+            HALF_DIM=head_dim // 2,
+            GATE_N=gate_n,
+        )
+        return q, k, v, gate
     _qkv_gate_linear_rope_split_kernel[grid](
         x_2d,
         qkv_weight,
@@ -1220,6 +1632,13 @@ def triton_linear_gelu(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
     M = x_2d.shape[0]
     out = torch.empty((M, N), device=x.device, dtype=x.dtype)
     grid = lambda meta: ((M // meta["BLOCK_M"]) * (N // meta["BLOCK_N"]),)
+    if can_use_tma(x) and weight.is_contiguous():
+        xd = TensorDescriptor.from_tensor(x_2d, [128, 32])
+        wd = TensorDescriptor.from_tensor(weight, [128, 32])
+        od = TensorDescriptor.from_tensor(out, [128, 128])
+        out_tl_dtype = tl.bfloat16 if x.dtype == torch.bfloat16 else tl.float16
+        _tma_linear_gelu_kernel[grid](xd, wd, bias, od, M, N, K, OUT_DTYPE=out_tl_dtype)
+        return out.view(*orig_shape[:-1], N)
     _linear_gelu_kernel[grid](
         x_2d,
         weight,
@@ -1251,6 +1670,11 @@ def triton_row_complete_linear_add_rmsnorm(
     sum_out = torch.empty((M, D), device=x.device, dtype=x.dtype)
     norm_out = torch.empty((M, D), device=x.device, dtype=x.dtype)
     grid = lambda meta: (M // meta["BLOCK_M"],)
+    if can_use_tma(x) and weight.is_contiguous():
+        xd = TensorDescriptor.from_tensor(x_2d, [64, 32])
+        wd = TensorDescriptor.from_tensor(weight, [D, 32])
+        _tma_rc_linear_add_rmsnorm_kernel[grid](xd, wd, r_2d, norm_weight, sum_out, norm_out, M, K, D=D, EPS=eps)
+        return sum_out.view(orig_shape), norm_out.view(orig_shape)
     _row_complete_linear_add_rmsnorm_kernel[grid](
         x_2d,
         weight,
@@ -1296,6 +1720,13 @@ def triton_row_complete_ffn_out_transpose_rmsnorm(
     out_norm = torch.empty_like(out) if write_next else out
     nw = next_weight if write_next else post_weight
     grid = lambda meta: (M // meta["BLOCK_M"],)
+    if can_use_tma(h) and weight.is_contiguous():
+        hd = TensorDescriptor.from_tensor(h_2d, [64, 32])
+        wd = TensorDescriptor.from_tensor(weight, [D, 32])
+        _tma_rc_ffn_out_transpose_kernel[grid](
+            hd, wd, bias, r_2d, post_weight, nw, out, out_norm, M, K, n_dim, f_dim, D=D, EPS=eps, WRITE_NEXT_NORM=write_next
+        )
+        return out, (out_norm if write_next else None)
     _row_complete_ffn_out_transpose_kernel[grid](
         h_2d,
         weight,
@@ -1351,6 +1782,30 @@ def triton_row_complete_ffn_out_add_adapter_transpose(
     out_norm = torch.empty_like(out) if write_next else out
     nw = next_weight if write_next else post_weight
     grid = lambda meta: (M // meta["BLOCK_M"],)
+    if can_use_tma(h) and weight.is_contiguous():
+        hd = TensorDescriptor.from_tensor(h_2d, [64, 32])
+        wd = TensorDescriptor.from_tensor(weight, [D, 32])
+        _tma_rc_ffn_out_add_adapter_transpose_kernel[grid](
+            hd,
+            wd,
+            bias,
+            r_2d,
+            post_weight,
+            ad_c,
+            nw,
+            out,
+            out_norm,
+            M,
+            K,
+            f_dim,
+            n_dim,
+            adapter_f,
+            D=D,
+            EPS=eps,
+            DO_TRANSPOSE=do_transpose,
+            WRITE_NEXT_NORM=write_next,
+        )
+        return out, (out_norm if write_next else None)
     _row_complete_ffn_out_add_adapter_transpose_kernel[grid](
         h_2d,
         weight,
