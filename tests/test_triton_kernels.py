@@ -37,15 +37,19 @@ class TritonKernelsTest(unittest.TestCase):
         torch.testing.assert_close(s_tri, s_ref, rtol=0, atol=0)
         torch.testing.assert_close(n_tri, n_ref, rtol=2e-2, atol=2e-2)
 
-        # QKV GEMM + RoPE + Split
+        # QKV + Gate GEMM + RoPE + Split (2-head)
         w_qkv = torch.randn(3 * H * HEAD_DIM, D, device=device, dtype=dtype) * 0.02
+        w_gate = torch.randn(H, D, device=device, dtype=dtype) * 0.02
+        b_gate = torch.randn(H, device=device, dtype=dtype) * 0.02
         rot = _rotary(F_DIM, device)
         cos, sin = _rotary_cos_sin(F_DIM, device)
-        q_tri, k_tri, v_tri = tk.triton_qkv_linear_rope_split(x, w_qkv, cos, sin, H, HEAD_DIM)
+        q_tri, k_tri, v_tri, gate_tri = tk.triton_qkv_gate_linear_rope_split(x, w_qkv, w_gate, b_gate, cos, sin, H, HEAD_DIM)
         q_ref, k_ref, v_ref = F.linear(x, w_qkv).unflatten(-1, (3, H, HEAD_DIM)).permute(2, 0, 3, 1, 4)
+        gate_ref = F.linear(x, w_gate, b_gate)
         torch.testing.assert_close(q_tri, apply_rotary(q_ref, rot), rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(k_tri, apply_rotary(k_ref, rot), rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(v_tri, v_ref.contiguous(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(gate_tri, gate_ref, rtol=2e-2, atol=2e-2)
 
         # Gated attention output (+ value_gain)
         att = torch.randn(N_DIM, H, F_DIM, HEAD_DIM, device=device, dtype=dtype)

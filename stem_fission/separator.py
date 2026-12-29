@@ -21,6 +21,7 @@ from stem_fission.triton_kernels import (
     triton_gated_attn_out,
     triton_linear_add,
     triton_linear_gelu,
+    triton_qkv_gate_linear_rope_split,
     triton_qkv_linear_rope_split,
     triton_qkv_rope_split,
     triton_residual_rmsnorm,
@@ -115,10 +116,16 @@ class Attention(nn.Module):
             x_norm = triton_rmsnorm(x, self.norm.weight, self.norm.eps) if pre_normed is None else pre_normed
             cos, sin = cos_sin
             if can_use_triton_mm(x_norm, self.qkv.weight):
-                q, k, v = triton_qkv_linear_rope_split(x_norm, self.qkv.weight, cos, sin, self.heads, HEAD_DIM)
+                if self.heads % 2 == 0:
+                    q, k, v, gate = triton_qkv_gate_linear_rope_split(
+                        x_norm, self.qkv.weight, self.gate.weight, self.gate.bias, cos, sin, self.heads, HEAD_DIM
+                    )
+                else:
+                    q, k, v = triton_qkv_linear_rope_split(x_norm, self.qkv.weight, cos, sin, self.heads, HEAD_DIM)
+                    gate = self.gate(x_norm)
             else:
                 q, k, v = triton_qkv_rope_split(self.qkv(x_norm), cos, sin, self.heads, HEAD_DIM)
-            gate = self.gate(x_norm)
+                gate = self.gate(x_norm)
             if attn_mask is not None:
                 attended = _sdpa_with_bias(q, k, v, attn_mask)
             else:

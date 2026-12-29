@@ -292,6 +292,142 @@ if HAS_TRITON:
             triton.Config({"BLOCK_M": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=3, num_warps=4),
             triton.Config({"BLOCK_M": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=8),
             triton.Config({"BLOCK_M": 64, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=4, num_warps=8),
+        ],
+        key=["M", "K", "H"],
+    )
+    @triton.jit
+    def _qkv_gate_linear_rope_split_kernel(
+        x_ptr,
+        w_ptr,
+        gw_ptr,
+        gb_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        gate_ptr,
+        M,
+        S,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_gwn,
+        stride_gwk,
+        stride_ob,
+        stride_oh,
+        stride_os,
+        stride_gm,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        GATE_N: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Fused 2-head (BLOCK_N=128) QKV GEMM + fp32 RoPE + Split + L2-hot Gate GEMM."""
+        pid = tl.program_id(0)
+        num_pid_m = M // BLOCK_M
+        n_qkv_tiles = (3 * H) // 2
+        num_pid_n = n_qkv_tiles + 1
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = tl.max_contiguous(tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        offs_k = tl.arange(0, BLOCK_K)
+        x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
+
+        if pid_n == n_qkv_tiles:
+            offs_g = tl.arange(0, GATE_N)
+            mask_g = offs_g < H
+            gw_ptrs = gw_ptr + offs_k[:, None] * stride_gwk + offs_g[None, :] * stride_gwn
+            g_acc = tl.zeros((BLOCK_M, GATE_N), dtype=tl.float32)
+            for _ in range(0, K // BLOCK_K):
+                a = tl.load(x_ptrs)
+                b = tl.load(gw_ptrs, mask=mask_g[None, :], other=0.0)
+                g_acc = tl.dot(a, b, g_acc)
+                x_ptrs += BLOCK_K * stride_xk
+                gw_ptrs += BLOCK_K * stride_gwk
+            gb = tl.load(gb_ptr + offs_g, mask=mask_g, other=0.0).to(tl.float32)
+            g_out = (g_acc + gb[None, :]).to(gate_ptr.dtype.element_ty)
+            tl.store(gate_ptr + offs_m[:, None] * stride_gm + offs_g[None, :], g_out, mask=mask_g[None, :])
+            return
+
+        BLOCK_N: tl.constexpr = 2 * HEAD_DIM
+        offs_n = tl.max_contiguous(tl.multiple_of(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), BLOCK_N), BLOCK_N)
+        w_ptrs = w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for _ in range(0, K // BLOCK_K):
+            a = tl.load(x_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc)
+            x_ptrs += BLOCK_K * stride_xk
+            w_ptrs += BLOCK_K * stride_wk
+
+        b_idx = offs_m // S
+        s_idx = offs_m % S
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_h2 = tl.arange(0, 2)
+
+        half_tiles: tl.constexpr = H // 2
+        if pid_n < 2 * half_tiles:
+            offs_half = tl.arange(0, HALF_DIM)
+            cs_offs = s_idx[:, None] * HALF_DIM + offs_half[None, :]
+            cos = tl.load(cos_ptr + cs_offs)[:, None, :]
+            sin = tl.load(sin_ptr + cs_offs)[:, None, :]
+            a0, a1 = tl.split(tl.reshape(acc, (BLOCK_M, 2, HALF_DIM, 2)))
+            acc3d = tl.reshape(tl.join(a0 * cos - a1 * sin, a0 * sin + a1 * cos), (BLOCK_M, 2, HEAD_DIM))
+        else:
+            acc3d = tl.reshape(acc, (BLOCK_M, 2, HEAD_DIM))
+
+        out = acc3d.to(q_ptr.dtype.element_ty)
+
+        if pid_n < half_tiles:
+            h0 = pid_n * 2
+            out_ptrs = (
+                q_ptr
+                + b_idx[:, None, None] * stride_ob
+                + (h0 + offs_h2[None, :, None]) * stride_oh
+                + s_idx[:, None, None] * stride_os
+                + offs_d[None, None, :]
+            )
+            tl.store(out_ptrs, out)
+        elif pid_n < 2 * half_tiles:
+            h0 = (pid_n - half_tiles) * 2
+            out_ptrs = (
+                k_ptr
+                + b_idx[:, None, None] * stride_ob
+                + (h0 + offs_h2[None, :, None]) * stride_oh
+                + s_idx[:, None, None] * stride_os
+                + offs_d[None, None, :]
+            )
+            tl.store(out_ptrs, out)
+        else:
+            h0 = (pid_n - 2 * half_tiles) * 2
+            out_ptrs = (
+                v_ptr
+                + b_idx[:, None, None] * stride_ob
+                + (h0 + offs_h2[None, :, None]) * stride_oh
+                + s_idx[:, None, None] * stride_os
+                + offs_d[None, None, :]
+            )
+            tl.store(out_ptrs, out)
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=8),
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=4),
         ],
         key=["M", "K", "H"],
     )
@@ -729,6 +865,60 @@ def triton_gated_attn_out(
         num_warps=4,
     )
     return out
+
+
+def triton_qkv_gate_linear_rope_split(
+    x: Tensor,
+    qkv_weight: Tensor,
+    gate_weight: Tensor,
+    gate_bias: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    heads: int,
+    head_dim: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Fused 2-head QKV GEMM + fp32 RoPE + Split + Gate GEMM: returns q, k, v [B, H, S, D] and gate [B, S, H]."""
+    B, S, K = x.shape
+    M = B * S
+    x_2d = x.reshape(M, K).contiguous()
+    q = torch.empty((B, heads, S, head_dim), device=x.device, dtype=x.dtype)
+    k = torch.empty((B, heads, S, head_dim), device=x.device, dtype=x.dtype)
+    v = torch.empty((B, heads, S, head_dim), device=x.device, dtype=x.dtype)
+    gate = torch.empty((B, S, heads), device=x.device, dtype=x.dtype)
+    gate_2d = gate.reshape(M, heads)
+    n_tiles = (3 * heads) // 2 + 1
+    gate_n = max(16, triton.next_power_of_2(heads))
+    grid = lambda meta: ((M // meta["BLOCK_M"]) * n_tiles,)
+    _qkv_gate_linear_rope_split_kernel[grid](
+        x_2d,
+        qkv_weight,
+        gate_weight,
+        gate_bias,
+        cos,
+        sin,
+        q,
+        k,
+        v,
+        gate_2d,
+        M,
+        S,
+        K,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        qkv_weight.stride(0),
+        qkv_weight.stride(1),
+        gate_weight.stride(0),
+        gate_weight.stride(1),
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        gate_2d.stride(0),
+        H=heads,
+        HEAD_DIM=head_dim,
+        HALF_DIM=head_dim // 2,
+        GATE_N=gate_n,
+    )
+    return q, k, v, gate
 
 
 def triton_qkv_linear_rope_split(
