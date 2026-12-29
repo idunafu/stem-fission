@@ -16,6 +16,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from stem_fission.rotary import apply_rotary, rotary_embedding
 from stem_fission.triton_kernels import (
+    can_use_row_complete_mm,
     can_use_triton,
     can_use_triton_mm,
     triton_gated_attn_out,
@@ -28,6 +29,9 @@ from stem_fission.triton_kernels import (
     triton_residual_rmsnorm_add_adapter_transpose,
     triton_residual_rmsnorm_transpose_rmsnorm,
     triton_rmsnorm,
+    triton_row_complete_ffn_out_add_adapter_transpose,
+    triton_row_complete_ffn_out_transpose_rmsnorm,
+    triton_row_complete_linear_add_rmsnorm,
     triton_swiglu,
 )
 
@@ -110,7 +114,8 @@ class Attention(nn.Module):
         pre_normed: Tensor | None = None,
         cos_sin: tuple[Tensor, Tensor] | None = None,
         residual: Tensor | None = None,
-    ) -> Tensor:
+        post_rms_norm: nn.RMSNorm | None = None,
+    ) -> Tensor | tuple[Tensor, Tensor]:
         attn_mask = None if self.bias is None else self.bias.unsqueeze(0)
         if can_use_triton(x) and cos_sin is not None:
             x_norm = triton_rmsnorm(x, self.norm.weight, self.norm.eps) if pre_normed is None else pre_normed
@@ -131,10 +136,21 @@ class Attention(nn.Module):
             else:
                 attended = F.scaled_dot_product_attention(q, k, v)
             gated = triton_gated_attn_out(attended, gate, v, self.value_gain)
+            if residual is not None and post_rms_norm is not None and can_use_row_complete_mm(gated, self.out.weight):
+                return triton_row_complete_linear_add_rmsnorm(
+                    gated, self.out.weight, residual, post_rms_norm.weight, post_rms_norm.eps
+                )
             if residual is not None and can_use_triton_mm(gated, self.out.weight):
-                return triton_linear_add(gated, self.out.weight, residual)
+                out_res = triton_linear_add(gated, self.out.weight, residual)
+                if post_rms_norm is not None:
+                    return out_res, triton_rmsnorm(out_res, post_rms_norm.weight, post_rms_norm.eps)
+                return out_res
             out = self.out(gated)
-            return out if residual is None else residual + out
+            if residual is None:
+                return out
+            if post_rms_norm is not None:
+                return triton_residual_rmsnorm(residual, out, post_rms_norm.weight, post_rms_norm.eps, return_sum=True)
+            return residual + out
 
         x_norm = self.norm(x) if pre_normed is None else pre_normed
         q, k, v = self.qkv(x_norm).unflatten(-1, (3, self.heads, HEAD_DIM)).permute(2, 0, 3, 1, 4)
@@ -145,7 +161,12 @@ class Attention(nn.Module):
             attended = attended + self.value_gain * v
         gated = attended.transpose(1, 2) * self.gate(x_norm).sigmoid().unsqueeze(-1)
         out = self.out(gated.flatten(-2))
-        return out if residual is None else residual + out
+        if residual is None:
+            return out
+        out_res = residual + out
+        if post_rms_norm is not None:
+            return out_res, post_rms_norm(out_res)
+        return out_res
 
 
 class GatedConv(nn.Module):
@@ -184,26 +205,24 @@ class TransformerBlock(nn.Module):
         pre_normed: Tensor | None = None,
         cos_sin: tuple[Tensor, Tensor] | None = None,
         skip_post_norm: bool = False,
+        return_ffn_hidden: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor]:
         if can_use_triton(x) and cos_sin is not None:
             ff_norm, ff_in, _, ff_out = self.feed_forward
-            if can_use_triton_mm(x, self.attention.out.weight):
-                x = self.attention(x, rotary, pre_normed=pre_normed, cos_sin=cos_sin, residual=x)
-                if self.conv is not None:
-                    x = x + self.conv(x)
-                ffn_x = triton_rmsnorm(x, ff_norm.weight, ff_norm.eps)
+            if self.conv is None:
+                x, ffn_x = self.attention(
+                    x, rotary, pre_normed=pre_normed, cos_sin=cos_sin, residual=x, post_rms_norm=ff_norm
+                )
             else:
-                attn_out = self.attention(x, rotary, pre_normed=pre_normed, cos_sin=cos_sin)
-                if self.conv is None:
-                    x, ffn_x = triton_residual_rmsnorm(x, attn_out, ff_norm.weight, ff_norm.eps, return_sum=True)
-                else:
-                    x = x + attn_out
-                    x = x + self.conv(x)
-                    ffn_x = triton_rmsnorm(x, ff_norm.weight, ff_norm.eps)
+                x = self.attention(x, rotary, pre_normed=pre_normed, cos_sin=cos_sin, residual=x)
+                x = x + self.conv(x)
+                ffn_x = triton_rmsnorm(x, ff_norm.weight, ff_norm.eps)
             if can_use_triton_mm(ffn_x, ff_in.weight):
                 h = triton_linear_gelu(ffn_x, ff_in.weight, ff_in.bias)
             else:
                 h = F.gelu(ff_in(ffn_x))
+            if return_ffn_hidden:
+                return x, h
             delta = ff_out(h)
             if skip_post_norm:
                 return x, delta
@@ -268,6 +287,46 @@ class AxialLayer(nn.Module):
         transpose_for_next: bool,
     ) -> tuple[Tensor, Tensor | None]:
         """Fused Triton path keeping tensors pre-transposed and pre-normalized across adjacent layers."""
+        time_ff_out = self.time.feed_forward[3]
+        band_ff_out = self.band.feed_forward[3]
+        use_rc = can_use_row_complete_mm(
+            xt, self.time.attention.out.weight
+        ) and (time_ff_out.weight.shape[1] % 64 == 0)
+
+        if use_rc:
+            xt, ht = self.time(
+                xt, time_rotary, pre_normed=xt_norm, cos_sin=time_cos_sin, return_ffn_hidden=True
+            )
+            xb, xb_norm = triton_row_complete_ffn_out_transpose_rmsnorm(
+                ht,
+                time_ff_out.weight,
+                time_ff_out.bias,
+                xt,
+                self.time.norm.weight,
+                self.band.attention.norm.weight,
+                batch,
+                bands,
+                frames,
+                self.time.norm.eps,
+            )
+            xb, hb = self.band(
+                xb, band_rotary, pre_normed=xb_norm, cos_sin=band_cos_sin, return_ffn_hidden=True
+            )
+            return triton_row_complete_ffn_out_add_adapter_transpose(
+                hb,
+                band_ff_out.weight,
+                band_ff_out.bias,
+                xb,
+                self.band.norm.weight,
+                adapter_res,
+                next_time_norm_weight,
+                batch,
+                frames,
+                bands,
+                self.band.norm.eps,
+                do_transpose=transpose_for_next,
+            )
+
         xt, dt = self.time(xt, time_rotary, pre_normed=xt_norm, cos_sin=time_cos_sin, skip_post_norm=True)
         xb, xb_norm = triton_residual_rmsnorm_transpose_rmsnorm(
             xt, dt, self.time.norm.weight, self.band.attention.norm.weight, batch, bands, frames, self.time.norm.eps

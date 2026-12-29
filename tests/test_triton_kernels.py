@@ -77,6 +77,25 @@ class TritonKernelsTest(unittest.TestCase):
         val, g = xs.chunk(2, dim=-1)
         torch.testing.assert_close(tk.triton_swiglu(xs, gate_first=False), val * F.silu(g), rtol=2e-2, atol=2e-2)
 
+        # Row-complete AttnOut + Residual + RMSNorm
+        s_rc, n_rc = tk.triton_row_complete_linear_add_rmsnorm(x, w_out, delta, w, 1e-24)
+        s_rc_ref = F.linear(x, w_out) + delta
+        n_rc_ref = F.rms_norm(s_rc_ref, (D,), w, 1e-24)
+        torch.testing.assert_close(s_rc, s_rc_ref, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(n_rc, n_rc_ref, rtol=2e-2, atol=2e-2)
+
+        # Row-complete FFNOut + Bias + Residual + PostNorm + Transpose + NextNorm
+        h_ff = torch.randn(N_DIM, F_DIM, 4 * D, device=device, dtype=dtype)
+        w_ff2 = torch.randn(D, 4 * D, device=device, dtype=dtype) * 0.02
+        b_ff2 = torch.randn(D, device=device, dtype=dtype) * 0.02
+        y_rc, yn_rc = tk.triton_row_complete_ffn_out_transpose_rmsnorm(
+            h_ff, w_ff2, b_ff2, delta, w, w2, B, N_DIM, F_DIM, 1e-24
+        )
+        y_rc_ref = F.rms_norm(F.linear(h_ff, w_ff2, b_ff2) + delta, (D,), w, 1e-24).unflatten(0, (B, N_DIM)).transpose(1, 2).flatten(0, 1)
+        yn_rc_ref = F.rms_norm(y_rc_ref, (D,), w2, 1e-24)
+        torch.testing.assert_close(y_rc, y_rc_ref, rtol=5e-2, atol=5e-2)
+        torch.testing.assert_close(yn_rc, yn_rc_ref, rtol=5e-2, atol=5e-2)
+
         # Cross-block fused boundary (time -> band)
         y_tri, yn_tri = tk.triton_residual_rmsnorm_transpose_rmsnorm(x, delta, w, w2, B, N_DIM, F_DIM, 1e-24)
         y_ref = F.rms_norm(x + delta, (D,), w, 1e-24).unflatten(0, (B, N_DIM)).transpose(1, 2).flatten(0, 1)

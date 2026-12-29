@@ -30,6 +30,15 @@ def can_use_triton_mm(x: Tensor, weight: Tensor) -> bool:
     return M >= 128 and M % 128 == 0 and N % 128 == 0 and K % 64 == 0
 
 
+def can_use_row_complete_mm(x: Tensor, weight: Tensor) -> bool:
+    if not (HAS_TRITON and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and weight.dtype == x.dtype):
+        return False
+    K = x.shape[-1]
+    M = x.numel() // K
+    D = weight.shape[0]
+    return D in (128, 256, 512) and M >= 64 and M % 64 == 0 and K % 64 == 0
+
+
 if HAS_TRITON:
 
     @triton.jit
@@ -636,6 +645,221 @@ if HAS_TRITON:
         out_ptrs = out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
         tl.store(out_ptrs, out)
 
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_stages=3, num_warps=8),
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_stages=3, num_warps=8),
+            triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_stages=3, num_warps=8),
+        ],
+        key=["M", "K", "D"],
+    )
+    @triton.jit
+    def _row_complete_linear_add_rmsnorm_kernel(
+        x_ptr,
+        w_ptr,
+        res_ptr,
+        nw_ptr,
+        sum_out_ptr,
+        norm_out_ptr,
+        M,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_rm,
+        stride_sm,
+        stride_nm,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Row-complete GEMM (BLOCK_N=D) + Residual Add + RMSNorm."""
+        pid_m = tl.program_id(0)
+        offs_m = tl.max_contiguous(tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        offs_n = tl.arange(0, D)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
+        w_ptrs = w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+
+        acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+        for _ in range(0, K // BLOCK_K):
+            a = tl.load(x_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc)
+            x_ptrs += BLOCK_K * stride_xk
+            w_ptrs += BLOCK_K * stride_wk
+
+        res = tl.load(res_ptr + offs_m[:, None] * stride_rm + offs_n[None, :]).to(tl.float32)
+        s = (acc + res).to(sum_out_ptr.dtype.element_ty)
+        tl.store(sum_out_ptr + offs_m[:, None] * stride_sm + offs_n[None, :], s)
+
+        sf = s.to(tl.float32)
+        nw = tl.load(nw_ptr + offs_n).to(tl.float32)
+        rstd = tl.math.rsqrt(tl.sum(sf * sf, axis=1) / D + EPS)
+        yn = (sf * rstd[:, None] * nw[None, :]).to(norm_out_ptr.dtype.element_ty)
+        tl.store(norm_out_ptr + offs_m[:, None] * stride_nm + offs_n[None, :], yn)
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_stages=3, num_warps=8),
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_stages=3, num_warps=8),
+            triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_stages=3, num_warps=8),
+        ],
+        key=["M", "K", "D"],
+    )
+    @triton.jit
+    def _row_complete_ffn_out_transpose_kernel(
+        h_ptr,
+        w_ptr,
+        b_ptr,
+        res_ptr,
+        post_w_ptr,
+        next_w_ptr,
+        out_ptr,
+        out_norm_ptr,
+        M,
+        K,
+        N_DIM,
+        F_DIM,
+        stride_hm,
+        stride_hk,
+        stride_wn,
+        stride_wk,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        WRITE_NEXT_NORM: tl.constexpr,
+    ):
+        """Row-complete FFN Out GEMM + Bias + Residual + PostNorm + Transpose [B,N,F,D]->[B,F,N,D] + optional NextNorm."""
+        pid_m = tl.program_id(0)
+        offs_m = tl.max_contiguous(tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        offs_n = tl.arange(0, D)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        h_ptrs = h_ptr + offs_m[:, None] * stride_hm + offs_k[None, :] * stride_hk
+        w_ptrs = w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+
+        acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+        for _ in range(0, K // BLOCK_K):
+            a = tl.load(h_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc)
+            h_ptrs += BLOCK_K * stride_hk
+            w_ptrs += BLOCK_K * stride_wk
+
+        bias = tl.load(b_ptr + offs_n).to(tl.float32)
+        res = tl.load(res_ptr + offs_m[:, None] * D + offs_n[None, :]).to(tl.float32)
+        s = (acc + bias[None, :] + res).to(out_ptr.dtype.element_ty).to(tl.float32)
+
+        post_w = tl.load(post_w_ptr + offs_n).to(tl.float32)
+        rstd1 = tl.math.rsqrt(tl.sum(s * s, axis=1) / D + EPS)
+        y = (s * rstd1[:, None] * post_w[None, :]).to(out_ptr.dtype.element_ty)
+
+        f = offs_m % F_DIM
+        bn = offs_m // F_DIM
+        n = bn % N_DIM
+        b_idx = bn // N_DIM
+        out_row = (b_idx * F_DIM + f) * N_DIM + n
+
+        tl.store(out_ptr + out_row[:, None] * D + offs_n[None, :], y)
+
+        if WRITE_NEXT_NORM:
+            yf = y.to(tl.float32)
+            next_w = tl.load(next_w_ptr + offs_n).to(tl.float32)
+            rstd2 = tl.math.rsqrt(tl.sum(yf * yf, axis=1) / D + EPS)
+            yn = (yf * rstd2[:, None] * next_w[None, :]).to(out_norm_ptr.dtype.element_ty)
+            tl.store(out_norm_ptr + out_row[:, None] * D + offs_n[None, :], yn)
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_stages=3, num_warps=8),
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_stages=3, num_warps=8),
+            triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_stages=3, num_warps=8),
+        ],
+        key=["M", "K", "D"],
+    )
+    @triton.jit
+    def _row_complete_ffn_out_add_adapter_transpose_kernel(
+        h_ptr,
+        w_ptr,
+        b_ptr,
+        res_ptr,
+        post_w_ptr,
+        adapter_ptr,
+        next_w_ptr,
+        out_ptr,
+        out_norm_ptr,
+        M,
+        K,
+        F_DIM,
+        N_DIM,
+        ADAPTER_F,
+        stride_hm,
+        stride_hk,
+        stride_wn,
+        stride_wk,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        DO_TRANSPOSE: tl.constexpr,
+        WRITE_NEXT_NORM: tl.constexpr,
+    ):
+        """Row-complete FFN Out GEMM + Bias + Residual + PostNorm + Adapter + optional Transpose + optional NextNorm."""
+        pid_m = tl.program_id(0)
+        offs_m = tl.max_contiguous(tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        offs_n = tl.arange(0, D)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        h_ptrs = h_ptr + offs_m[:, None] * stride_hm + offs_k[None, :] * stride_hk
+        w_ptrs = w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+
+        acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+        for _ in range(0, K // BLOCK_K):
+            a = tl.load(h_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc)
+            h_ptrs += BLOCK_K * stride_hk
+            w_ptrs += BLOCK_K * stride_wk
+
+        bias = tl.load(b_ptr + offs_n).to(tl.float32)
+        res = tl.load(res_ptr + offs_m[:, None] * D + offs_n[None, :]).to(tl.float32)
+        s = (acc + bias[None, :] + res).to(out_ptr.dtype.element_ty).to(tl.float32)
+
+        post_w = tl.load(post_w_ptr + offs_n).to(tl.float32)
+        rstd1 = tl.math.rsqrt(tl.sum(s * s, axis=1) / D + EPS)
+        y_norm = (s * rstd1[:, None] * post_w[None, :]).to(out_ptr.dtype.element_ty)
+
+        n = offs_m % N_DIM
+        bf = offs_m // N_DIM
+        f = bf % F_DIM
+        b_idx = bf // F_DIM
+
+        mask_ad = f < ADAPTER_F
+        ad_row = b_idx * ADAPTER_F + f
+        ad = tl.load(adapter_ptr + ad_row[:, None] * D + offs_n[None, :], mask=mask_ad[:, None], other=0.0).to(
+            tl.float32
+        )
+        y = (y_norm.to(tl.float32) + ad).to(out_ptr.dtype.element_ty)
+
+        if DO_TRANSPOSE:
+            out_row = (b_idx * N_DIM + n) * F_DIM + f
+        else:
+            out_row = offs_m
+
+        tl.store(out_ptr + out_row[:, None] * D + offs_n[None, :], y)
+
+        if WRITE_NEXT_NORM:
+            yf = y.to(tl.float32)
+            next_w = tl.load(next_w_ptr + offs_n).to(tl.float32)
+            rstd2 = tl.math.rsqrt(tl.sum(yf * yf, axis=1) / D + EPS)
+            yn = (yf * rstd2[:, None] * next_w[None, :]).to(out_norm_ptr.dtype.element_ty)
+            tl.store(out_norm_ptr + out_row[:, None] * D + offs_n[None, :], yn)
+
     @triton.jit
     def _swiglu_kernel(
         x_ptr,
@@ -1012,6 +1236,146 @@ def triton_linear_gelu(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
         out.stride(1),
     )
     return out.view(*orig_shape[:-1], N)
+
+
+def triton_row_complete_linear_add_rmsnorm(
+    x: Tensor, weight: Tensor, residual: Tensor, norm_weight: Tensor, eps: float = 1e-24
+) -> tuple[Tensor, Tensor]:
+    """Row-complete GEMM + Residual Add + RMSNorm: returns (x @ w.T + residual, rmsnorm(...))."""
+    orig_shape = x.shape
+    K = orig_shape[-1]
+    D = weight.shape[0]
+    M = x.numel() // K
+    x_2d = x.reshape(M, K).contiguous()
+    r_2d = residual.reshape(M, D).contiguous()
+    sum_out = torch.empty((M, D), device=x.device, dtype=x.dtype)
+    norm_out = torch.empty((M, D), device=x.device, dtype=x.dtype)
+    grid = lambda meta: (M // meta["BLOCK_M"],)
+    _row_complete_linear_add_rmsnorm_kernel[grid](
+        x_2d,
+        weight,
+        r_2d,
+        norm_weight,
+        sum_out,
+        norm_out,
+        M,
+        K,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        r_2d.stride(0),
+        sum_out.stride(0),
+        norm_out.stride(0),
+        D=D,
+        EPS=eps,
+    )
+    return sum_out.view(orig_shape), norm_out.view(orig_shape)
+
+
+def triton_row_complete_ffn_out_transpose_rmsnorm(
+    h: Tensor,
+    weight: Tensor,
+    bias: Tensor,
+    residual: Tensor,
+    post_weight: Tensor,
+    next_weight: Tensor | None,
+    batch: int,
+    n_dim: int,
+    f_dim: int,
+    eps: float = 1e-24,
+) -> tuple[Tensor, Tensor | None]:
+    """Row-complete FFN Out GEMM + Bias + Residual + PostNorm + Transpose [B*N,F,D]->[B*F,N,D] + optional NextNorm."""
+    K = h.shape[-1]
+    D = weight.shape[0]
+    M = batch * n_dim * f_dim
+    h_2d = h.reshape(M, K).contiguous()
+    r_2d = residual.reshape(M, D).contiguous()
+    out = torch.empty((batch * f_dim, n_dim, D), device=h.device, dtype=h.dtype)
+    write_next = next_weight is not None
+    out_norm = torch.empty_like(out) if write_next else out
+    nw = next_weight if write_next else post_weight
+    grid = lambda meta: (M // meta["BLOCK_M"],)
+    _row_complete_ffn_out_transpose_kernel[grid](
+        h_2d,
+        weight,
+        bias,
+        r_2d,
+        post_weight,
+        nw,
+        out,
+        out_norm,
+        M,
+        K,
+        n_dim,
+        f_dim,
+        h_2d.stride(0),
+        h_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        D=D,
+        EPS=eps,
+        WRITE_NEXT_NORM=write_next,
+    )
+    return out, (out_norm if write_next else None)
+
+
+def triton_row_complete_ffn_out_add_adapter_transpose(
+    h: Tensor,
+    weight: Tensor,
+    bias: Tensor,
+    residual: Tensor,
+    post_weight: Tensor,
+    adapter_res: Tensor,
+    next_weight: Tensor | None,
+    batch: int,
+    f_dim: int,
+    n_dim: int,
+    eps: float = 1e-24,
+    *,
+    do_transpose: bool = False,
+) -> tuple[Tensor, Tensor | None]:
+    """Row-complete FFN Out GEMM + Bias + Residual + PostNorm + Adapter + optional Transpose + optional NextNorm."""
+    K = h.shape[-1]
+    D = weight.shape[0]
+    M = batch * f_dim * n_dim
+    h_2d = h.reshape(M, K).contiguous()
+    r_2d = residual.reshape(M, D).contiguous()
+    ad_c = adapter_res.contiguous()
+    adapter_f = adapter_res.shape[1]
+    if do_transpose:
+        out = torch.empty((batch * n_dim, f_dim, D), device=h.device, dtype=h.dtype)
+    else:
+        out = torch.empty((batch, f_dim, n_dim, D), device=h.device, dtype=h.dtype)
+    write_next = next_weight is not None
+    out_norm = torch.empty_like(out) if write_next else out
+    nw = next_weight if write_next else post_weight
+    grid = lambda meta: (M // meta["BLOCK_M"],)
+    _row_complete_ffn_out_add_adapter_transpose_kernel[grid](
+        h_2d,
+        weight,
+        bias,
+        r_2d,
+        post_weight,
+        ad_c,
+        nw,
+        out,
+        out_norm,
+        M,
+        K,
+        f_dim,
+        n_dim,
+        adapter_f,
+        h_2d.stride(0),
+        h_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        D=D,
+        EPS=eps,
+        DO_TRANSPOSE=do_transpose,
+        WRITE_NEXT_NORM=write_next,
+    )
+    return out, (out_norm if write_next else None)
 
 
 def triton_swiglu(x: Tensor, *, gate_first: bool = False) -> Tensor:
