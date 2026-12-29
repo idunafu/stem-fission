@@ -1,0 +1,846 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Custom lossless Triton kernels for CUDA inference."""
+
+import torch
+from torch import Tensor
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except ImportError:
+    HAS_TRITON = False
+
+
+def can_use_triton(tensor: Tensor) -> bool:
+    return HAS_TRITON and tensor.is_cuda
+
+
+def can_use_triton_mm(x: Tensor, weight: Tensor) -> bool:
+    if not (HAS_TRITON and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and weight.dtype == x.dtype):
+        return False
+    K = x.shape[-1]
+    M = x.numel() // K
+    N = weight.shape[0]
+    return M >= 128 and M % 128 == 0 and N % 128 == 0 and K % 64 == 0
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _rmsnorm_kernel(
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        stride_xm,
+        stride_om,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        mean_sq = tl.sum(x * x, axis=0) / D
+        rstd = tl.math.rsqrt(mean_sq + EPS)
+        y = x * rstd * w
+        tl.store(out_ptr + row * stride_om + offs, y, mask=mask)
+
+    @triton.jit
+    def _residual_rmsnorm_kernel(
+        x_ptr,
+        delta_ptr,
+        w_ptr,
+        sum_out_ptr,
+        norm_out_ptr,
+        stride_xm,
+        stride_dm,
+        stride_sm,
+        stride_nm,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        WRITE_SUM: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
+        d = tl.load(delta_ptr + row * stride_dm + offs, mask=mask, other=0.0).to(tl.float32)
+        s = x + d
+        if WRITE_SUM:
+            tl.store(sum_out_ptr + row * stride_sm + offs, s, mask=mask)
+        s = s.to(x_ptr.dtype.element_ty).to(tl.float32)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        mean_sq = tl.sum(s * s, axis=0) / D
+        rstd = tl.math.rsqrt(mean_sq + EPS)
+        y = s * rstd * w
+        tl.store(norm_out_ptr + row * stride_nm + offs, y, mask=mask)
+
+    @triton.jit
+    def _residual_rmsnorm_transpose_rmsnorm_kernel(
+        x_ptr,
+        delta_ptr,
+        post_w_ptr,
+        next_w_ptr,
+        out_ptr,
+        out_norm_ptr,
+        N_DIM,
+        F_DIM,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        WRITE_NEXT_NORM: tl.constexpr,
+    ):
+        """Fuses: y = post_norm(x + delta), transpose [B, N, F, D] -> [B, F, N, D], and optional next_norm(y)."""
+        pid = tl.program_id(0)
+        f = pid % F_DIM
+        bn = pid // F_DIM
+        n = bn % N_DIM
+        b = bn // N_DIM
+
+        in_row = pid
+        out_row = (b * F_DIM + f) * N_DIM + n
+
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(x_ptr + in_row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        d = tl.load(delta_ptr + in_row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        s = (x + d).to(x_ptr.dtype.element_ty).to(tl.float32)
+
+        post_w = tl.load(post_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd1 = tl.math.rsqrt(tl.sum(s * s, axis=0) / D + EPS)
+        y = (s * rstd1 * post_w).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + out_row * D + offs, y, mask=mask)
+
+        if WRITE_NEXT_NORM:
+            yf = y.to(tl.float32)
+            next_w = tl.load(next_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            rstd2 = tl.math.rsqrt(tl.sum(yf * yf, axis=0) / D + EPS)
+            yn = (yf * rstd2 * next_w).to(out_norm_ptr.dtype.element_ty)
+            tl.store(out_norm_ptr + out_row * D + offs, yn, mask=mask)
+
+    @triton.jit
+    def _residual_rmsnorm_add_adapter_transpose_kernel(
+        x_ptr,
+        delta_ptr,
+        post_w_ptr,
+        adapter_ptr,
+        next_w_ptr,
+        out_ptr,
+        out_norm_ptr,
+        F_DIM,
+        N_DIM,
+        ADAPTER_F,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        DO_TRANSPOSE: tl.constexpr,
+        WRITE_NEXT_NORM: tl.constexpr,
+    ):
+        """Fuses: y = post_norm(x + delta) + adapter[b, f, 0, :], optional transpose [B, F, N, D] -> [B, N, F, D], and optional next_norm(y)."""
+        pid = tl.program_id(0)
+        n = pid % N_DIM
+        bf = pid // N_DIM
+        f = bf % F_DIM
+        b = bf // F_DIM
+
+        in_row = pid
+        if DO_TRANSPOSE:
+            out_row = (b * N_DIM + n) * F_DIM + f
+        else:
+            out_row = in_row
+
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(x_ptr + in_row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        d = tl.load(delta_ptr + in_row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        s = (x + d).to(x_ptr.dtype.element_ty).to(tl.float32)
+
+        post_w = tl.load(post_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd1 = tl.math.rsqrt(tl.sum(s * s, axis=0) / D + EPS)
+        y_norm = (s * rstd1 * post_w).to(out_ptr.dtype.element_ty)
+
+        if f < ADAPTER_F:
+            ad_row = b * ADAPTER_F + f
+            ad = tl.load(adapter_ptr + ad_row * D + offs, mask=mask, other=0.0).to(tl.float32)
+            y = (y_norm.to(tl.float32) + ad).to(out_ptr.dtype.element_ty)
+        else:
+            y = y_norm
+
+        tl.store(out_ptr + out_row * D + offs, y, mask=mask)
+
+        if WRITE_NEXT_NORM:
+            yf = y.to(tl.float32)
+            next_w = tl.load(next_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            rstd2 = tl.math.rsqrt(tl.sum(yf * yf, axis=0) / D + EPS)
+            yn = (yf * rstd2 * next_w).to(out_norm_ptr.dtype.element_ty)
+            tl.store(out_norm_ptr + out_row * D + offs, yn, mask=mask)
+
+    @triton.jit
+    def _qkv_rope_split_kernel(
+        qkv_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        S,
+        stride_qkv_b,
+        stride_qkv_s,
+        stride_out_b,
+        stride_out_h,
+        stride_out_s,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        """Splits qkv [B, S, 3*H*D] into contiguous q, k, v [B, H, S, D] and applies fp32 RoPE to q and k."""
+        pid_s = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_b = tl.program_id(2)
+
+        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask_s = offs_s < S
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_half = tl.arange(0, HALF_DIM)
+
+        cs_offs = offs_s[:, None] * HALF_DIM + offs_half[None, :]
+        cos = tl.load(cos_ptr + cs_offs, mask=mask_s[:, None], other=1.0)
+        sin = tl.load(sin_ptr + cs_offs, mask=mask_s[:, None], other=0.0)
+
+        base_in = pid_b * stride_qkv_b + offs_s[:, None] * stride_qkv_s
+        hd = H * HEAD_DIM
+        q_in_offs = base_in + (pid_h * HEAD_DIM + offs_d[None, :])
+        k_in_offs = base_in + (hd + pid_h * HEAD_DIM + offs_d[None, :])
+        v_in_offs = base_in + (2 * hd + pid_h * HEAD_DIM + offs_d[None, :])
+
+        out_offs = pid_b * stride_out_b + pid_h * stride_out_h + offs_s[:, None] * stride_out_s + offs_d[None, :]
+
+        q_raw = tl.load(qkv_ptr + q_in_offs, mask=mask_s[:, None], other=0.0).to(tl.float32)
+        q0, q1 = tl.split(tl.reshape(q_raw, (BLOCK_S, HALF_DIM, 2)))
+        q_out = tl.reshape(tl.join(q0 * cos - q1 * sin, q0 * sin + q1 * cos), (BLOCK_S, HEAD_DIM)).to(
+            q_ptr.dtype.element_ty
+        )
+        tl.store(q_ptr + out_offs, q_out, mask=mask_s[:, None])
+
+        k_raw = tl.load(qkv_ptr + k_in_offs, mask=mask_s[:, None], other=0.0).to(tl.float32)
+        k0, k1 = tl.split(tl.reshape(k_raw, (BLOCK_S, HALF_DIM, 2)))
+        k_out = tl.reshape(tl.join(k0 * cos - k1 * sin, k0 * sin + k1 * cos), (BLOCK_S, HEAD_DIM)).to(
+            k_ptr.dtype.element_ty
+        )
+        tl.store(k_ptr + out_offs, k_out, mask=mask_s[:, None])
+
+        v_raw = tl.load(qkv_ptr + v_in_offs, mask=mask_s[:, None], other=0.0)
+        tl.store(v_ptr + out_offs, v_raw, mask=mask_s[:, None])
+
+    @triton.jit
+    def _gated_attn_out_kernel(
+        att_ptr,
+        gate_ptr,
+        v_ptr,
+        vgain_ptr,
+        out_ptr,
+        S,
+        stride_att_b,
+        stride_att_h,
+        stride_att_s,
+        stride_gate_b,
+        stride_gate_s,
+        stride_out_b,
+        stride_out_s,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        HAS_VALUE_GAIN: tl.constexpr,
+    ):
+        """Fuses: (attended + value_gain * v).transpose(1, 2) * sigmoid(gate).unsqueeze(-1) -> [B, S, H*D]."""
+        pid_s = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_b = tl.program_id(2)
+
+        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask_s = offs_s < S
+        offs_d = tl.arange(0, HEAD_DIM)
+
+        att_offs = pid_b * stride_att_b + pid_h * stride_att_h + offs_s[:, None] * stride_att_s + offs_d[None, :]
+        a = tl.load(att_ptr + att_offs, mask=mask_s[:, None], other=0.0).to(tl.float32)
+
+        if HAS_VALUE_GAIN:
+            v = tl.load(v_ptr + att_offs, mask=mask_s[:, None], other=0.0).to(tl.float32)
+            vg = tl.load(vgain_ptr + pid_h).to(tl.float32)
+            a = (a + vg * v).to(att_ptr.dtype.element_ty).to(tl.float32)
+
+        g_offs = pid_b * stride_gate_b + offs_s * stride_gate_s + pid_h
+        g_raw = tl.load(gate_ptr + g_offs, mask=mask_s, other=0.0).to(tl.float32)
+        g = tl.sigmoid(g_raw).to(att_ptr.dtype.element_ty).to(tl.float32)
+
+        y = (a * g[:, None]).to(out_ptr.dtype.element_ty)
+        out_offs = pid_b * stride_out_b + offs_s[:, None] * stride_out_s + (pid_h * HEAD_DIM + offs_d[None, :])
+        tl.store(out_ptr + out_offs, y, mask=mask_s[:, None])
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=8),
+            triton.Config({"BLOCK_M": 64, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=4),
+        ],
+        key=["M", "K", "H"],
+    )
+    @triton.jit
+    def _qkv_linear_rope_split_kernel(
+        x_ptr,
+        w_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        M,
+        S,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_ob,
+        stride_oh,
+        stride_os,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Fused QKV GEMM + fp32 RoPE + Split directly to contiguous Q, K, V [B, H, S, HEAD_DIM]."""
+        pid = tl.program_id(0)
+        num_pid_m = M // BLOCK_M
+        num_pid_n = 3 * H
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = tl.max_contiguous(tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        offs_n = tl.max_contiguous(tl.multiple_of(pid_n * HEAD_DIM + tl.arange(0, HEAD_DIM), HEAD_DIM), HEAD_DIM)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
+        w_ptrs = w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+
+        acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+        for _ in range(0, K // BLOCK_K):
+            a = tl.load(x_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc)
+            x_ptrs += BLOCK_K * stride_xk
+            w_ptrs += BLOCK_K * stride_wk
+
+        b_idx = offs_m // S
+        s_idx = offs_m % S
+        offs_d = tl.arange(0, HEAD_DIM)
+
+        if pid_n < 2 * H:
+            offs_half = tl.arange(0, HALF_DIM)
+            cs_offs = s_idx[:, None] * HALF_DIM + offs_half[None, :]
+            cos = tl.load(cos_ptr + cs_offs)
+            sin = tl.load(sin_ptr + cs_offs)
+            a0, a1 = tl.split(tl.reshape(acc, (BLOCK_M, HALF_DIM, 2)))
+            acc = tl.reshape(tl.join(a0 * cos - a1 * sin, a0 * sin + a1 * cos), (BLOCK_M, HEAD_DIM))
+
+        out = acc.to(q_ptr.dtype.element_ty)
+
+        if pid_n < H:
+            h = pid_n
+            out_ptrs = q_ptr + b_idx[:, None] * stride_ob + h * stride_oh + s_idx[:, None] * stride_os + offs_d[None, :]
+            tl.store(out_ptrs, out)
+        elif pid_n < 2 * H:
+            h = pid_n - H
+            out_ptrs = k_ptr + b_idx[:, None] * stride_ob + h * stride_oh + s_idx[:, None] * stride_os + offs_d[None, :]
+            tl.store(out_ptrs, out)
+        else:
+            h = pid_n - 2 * H
+            out_ptrs = v_ptr + b_idx[:, None] * stride_ob + h * stride_oh + s_idx[:, None] * stride_os + offs_d[None, :]
+            tl.store(out_ptrs, out)
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=4),
+        ],
+        key=["M", "N", "K"],
+    )
+    @triton.jit
+    def _linear_add_kernel(
+        x_ptr,
+        w_ptr,
+        res_ptr,
+        out_ptr,
+        M,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_rm,
+        stride_rn,
+        stride_om,
+        stride_on,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Fused BF16/FP16 GEMM + Residual Add (no bias): out = x @ w.T + res."""
+        pid = tl.program_id(0)
+        num_pid_m = M // BLOCK_M
+        num_pid_n = N // BLOCK_N
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = tl.max_contiguous(tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        offs_n = tl.max_contiguous(tl.multiple_of(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), BLOCK_N), BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
+        w_ptrs = w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for _ in range(0, K // BLOCK_K):
+            a = tl.load(x_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc)
+            x_ptrs += BLOCK_K * stride_xk
+            w_ptrs += BLOCK_K * stride_wk
+
+        res = tl.load(res_ptr + offs_m[:, None] * stride_rm + offs_n[None, :] * stride_rn).to(tl.float32)
+        out = (acc + res).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on, out)
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=4, num_warps=8),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=8),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=4, num_warps=4),
+        ],
+        key=["M", "N", "K"],
+    )
+    @triton.jit
+    def _linear_gelu_kernel(
+        x_ptr,
+        w_ptr,
+        b_ptr,
+        out_ptr,
+        M,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_om,
+        stride_on,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Fused BF16/FP16 GEMM + Bias + exact GELU epilogue (requires M%128==0, N%128==0, K%64==0)."""
+        pid = tl.program_id(0)
+        num_pid_m = M // BLOCK_M
+        num_pid_n = N // BLOCK_N
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = tl.max_contiguous(tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        offs_n = tl.max_contiguous(tl.multiple_of(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), BLOCK_N), BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
+        w_ptrs = w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for _ in range(0, K // BLOCK_K):
+            a = tl.load(x_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc)
+            x_ptrs += BLOCK_K * stride_xk
+            w_ptrs += BLOCK_K * stride_wk
+
+        bias = tl.load(b_ptr + offs_n).to(tl.float32)
+        acc = acc + bias[None, :]
+        # Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2)))
+        gelu = 0.5 * acc * (1.0 + tl.math.erf(acc * 0.7071067811865476))
+        out = gelu.to(out_ptr.dtype.element_ty)
+
+        out_ptrs = out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
+        tl.store(out_ptrs, out)
+
+    @triton.jit
+    def _swiglu_kernel(
+        x_ptr,
+        out_ptr,
+        stride_xm,
+        stride_om,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        GATE_FIRST: tl.constexpr,
+    ):
+        """Fuses chunk(2, dim=-1) + silu(gate) * value."""
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        base = x_ptr + row * stride_xm
+        if GATE_FIRST:
+            gate = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32)
+            val = tl.load(base + H + offs, mask=mask, other=0.0).to(tl.float32)
+        else:
+            val = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32)
+            gate = tl.load(base + H + offs, mask=mask, other=0.0).to(tl.float32)
+        silu_gate = (gate * tl.sigmoid(gate)).to(out_ptr.dtype.element_ty).to(tl.float32)
+        out = (val * silu_gate).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * stride_om + offs, out, mask=mask)
+
+
+def triton_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-24) -> Tensor:
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    x_2d = x.reshape(-1, D).contiguous()
+    M = x_2d.shape[0]
+    out = torch.empty_like(x_2d)
+    BLOCK_D = triton.next_power_of_2(D)
+    num_warps = 4 if BLOCK_D <= 1024 else 8
+    _rmsnorm_kernel[(M,)](
+        x_2d, weight, out, x_2d.stride(0), out.stride(0), D=D, EPS=eps, BLOCK_D=BLOCK_D, num_warps=num_warps
+    )
+    return out.view(orig_shape)
+
+
+def triton_residual_rmsnorm(
+    x: Tensor, delta: Tensor, weight: Tensor, eps: float = 1e-24, *, return_sum: bool = True
+) -> tuple[Tensor, Tensor] | Tensor:
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    x_2d = x.reshape(-1, D).contiguous()
+    d_2d = delta.reshape(-1, D).contiguous()
+    M = x_2d.shape[0]
+    norm_out = torch.empty_like(x_2d)
+    sum_out = torch.empty_like(x_2d) if return_sum else norm_out
+    BLOCK_D = triton.next_power_of_2(D)
+    num_warps = 4 if BLOCK_D <= 1024 else 8
+    _residual_rmsnorm_kernel[(M,)](
+        x_2d,
+        d_2d,
+        weight,
+        sum_out,
+        norm_out,
+        x_2d.stride(0),
+        d_2d.stride(0),
+        sum_out.stride(0),
+        norm_out.stride(0),
+        D=D,
+        EPS=eps,
+        BLOCK_D=BLOCK_D,
+        WRITE_SUM=return_sum,
+        num_warps=num_warps,
+    )
+    if return_sum:
+        return sum_out.view(orig_shape), norm_out.view(orig_shape)
+    return norm_out.view(orig_shape)
+
+
+def triton_residual_rmsnorm_transpose_rmsnorm(
+    x: Tensor,
+    delta: Tensor,
+    post_weight: Tensor,
+    next_weight: Tensor | None,
+    batch: int,
+    n_dim: int,
+    f_dim: int,
+    eps: float = 1e-24,
+) -> tuple[Tensor, Tensor | None]:
+    """x, delta: [B*N, F, D] -> out, out_norm: [B*F, N, D]."""
+    D = x.shape[-1]
+    x_c = x.contiguous()
+    d_c = delta.contiguous()
+    out = torch.empty((batch * f_dim, n_dim, D), device=x.device, dtype=x.dtype)
+    write_next = next_weight is not None
+    out_norm = torch.empty_like(out) if write_next else out
+    nw = next_weight if write_next else post_weight
+    BLOCK_D = triton.next_power_of_2(D)
+    num_warps = 4 if BLOCK_D <= 1024 else 8
+    _residual_rmsnorm_transpose_rmsnorm_kernel[(batch * n_dim * f_dim,)](
+        x_c,
+        d_c,
+        post_weight,
+        nw,
+        out,
+        out_norm,
+        n_dim,
+        f_dim,
+        D=D,
+        EPS=eps,
+        BLOCK_D=BLOCK_D,
+        WRITE_NEXT_NORM=write_next,
+        num_warps=num_warps,
+    )
+    return out, (out_norm if write_next else None)
+
+
+def triton_residual_rmsnorm_add_adapter_transpose(
+    x: Tensor,
+    delta: Tensor,
+    post_weight: Tensor,
+    adapter_res: Tensor,
+    next_weight: Tensor | None,
+    batch: int,
+    f_dim: int,
+    n_dim: int,
+    eps: float = 1e-24,
+    *,
+    do_transpose: bool = False,
+) -> tuple[Tensor, Tensor | None]:
+    """x, delta: [B*F, N, D], adapter_res: [B, adapter_f, 1, D]."""
+    D = x.shape[-1]
+    x_c = x.contiguous()
+    d_c = delta.contiguous()
+    ad_c = adapter_res.contiguous()
+    adapter_f = adapter_res.shape[1]
+    if do_transpose:
+        out = torch.empty((batch * n_dim, f_dim, D), device=x.device, dtype=x.dtype)
+    else:
+        out = torch.empty((batch, f_dim, n_dim, D), device=x.device, dtype=x.dtype)
+    write_next = next_weight is not None
+    out_norm = torch.empty_like(out) if write_next else out
+    nw = next_weight if write_next else post_weight
+    BLOCK_D = triton.next_power_of_2(D)
+    num_warps = 4 if BLOCK_D <= 1024 else 8
+    _residual_rmsnorm_add_adapter_transpose_kernel[(batch * f_dim * n_dim,)](
+        x_c,
+        d_c,
+        post_weight,
+        ad_c,
+        nw,
+        out,
+        out_norm,
+        f_dim,
+        n_dim,
+        adapter_f,
+        D=D,
+        EPS=eps,
+        BLOCK_D=BLOCK_D,
+        DO_TRANSPOSE=do_transpose,
+        WRITE_NEXT_NORM=write_next,
+        num_warps=num_warps,
+    )
+    return out, (out_norm if write_next else None)
+
+
+def triton_qkv_rope_split(
+    qkv: Tensor, cos: Tensor, sin: Tensor, heads: int, head_dim: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    """qkv: [B, S, 3*H*D], cos/sin: [S, D//2] (fp32) -> q, k, v: [B, H, S, D]."""
+    B, S, _ = qkv.shape
+    qkv_c = qkv.contiguous()
+    q = torch.empty((B, heads, S, head_dim), device=qkv.device, dtype=qkv.dtype)
+    k = torch.empty((B, heads, S, head_dim), device=qkv.device, dtype=qkv.dtype)
+    v = torch.empty((B, heads, S, head_dim), device=qkv.device, dtype=qkv.dtype)
+    BLOCK_S = 32
+    grid = (triton.cdiv(S, BLOCK_S), heads, B)
+    _qkv_rope_split_kernel[grid](
+        qkv_c,
+        cos,
+        sin,
+        q,
+        k,
+        v,
+        S,
+        qkv_c.stride(0),
+        qkv_c.stride(1),
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        H=heads,
+        HEAD_DIM=head_dim,
+        HALF_DIM=head_dim // 2,
+        BLOCK_S=BLOCK_S,
+        num_warps=4,
+    )
+    return q, k, v
+
+
+def triton_gated_attn_out(
+    attended: Tensor,
+    gate: Tensor,
+    v: Tensor | None = None,
+    value_gain: Tensor | None = None,
+) -> Tensor:
+    """attended: [B, H, S, D], gate: [B, S, H] -> [B, S, H*D]."""
+    B, H, S, D = attended.shape
+    att_c = attended.contiguous()
+    gate_c = gate.contiguous()
+    has_vg = value_gain is not None and v is not None
+    v_c = v.contiguous() if has_vg else att_c
+    vg_c = value_gain.contiguous().view(-1) if has_vg else gate_c
+    out = torch.empty((B, S, H * D), device=attended.device, dtype=attended.dtype)
+    BLOCK_S = 32
+    grid = (triton.cdiv(S, BLOCK_S), H, B)
+    _gated_attn_out_kernel[grid](
+        att_c,
+        gate_c,
+        v_c,
+        vg_c,
+        out,
+        S,
+        att_c.stride(0),
+        att_c.stride(1),
+        att_c.stride(2),
+        gate_c.stride(0),
+        gate_c.stride(1),
+        out.stride(0),
+        out.stride(1),
+        HEAD_DIM=D,
+        BLOCK_S=BLOCK_S,
+        HAS_VALUE_GAIN=has_vg,
+        num_warps=4,
+    )
+    return out
+
+
+def triton_qkv_linear_rope_split(
+    x: Tensor, weight: Tensor, cos: Tensor, sin: Tensor, heads: int, head_dim: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fused QKV GEMM + fp32 RoPE + Split: x [B, S, K], weight [3*H*D, K] -> q, k, v [B, H, S, D]."""
+    B, S, K = x.shape
+    M = B * S
+    x_2d = x.reshape(M, K).contiguous()
+    q = torch.empty((B, heads, S, head_dim), device=x.device, dtype=x.dtype)
+    k = torch.empty((B, heads, S, head_dim), device=x.device, dtype=x.dtype)
+    v = torch.empty((B, heads, S, head_dim), device=x.device, dtype=x.dtype)
+    grid = lambda meta: ((M // meta["BLOCK_M"]) * (3 * heads),)
+    _qkv_linear_rope_split_kernel[grid](
+        x_2d,
+        weight,
+        cos,
+        sin,
+        q,
+        k,
+        v,
+        M,
+        S,
+        K,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        H=heads,
+        HEAD_DIM=head_dim,
+        HALF_DIM=head_dim // 2,
+    )
+    return q, k, v
+
+
+def triton_linear_add(x: Tensor, weight: Tensor, residual: Tensor) -> Tensor:
+    """Fused BF16/FP16 Linear (no bias) + Residual Add: x @ weight.T + residual."""
+    orig_shape = x.shape
+    K = orig_shape[-1]
+    N = weight.shape[0]
+    M = x.numel() // K
+    x_2d = x.reshape(M, K).contiguous()
+    r_2d = residual.reshape(M, N).contiguous()
+    out = torch.empty((M, N), device=x.device, dtype=x.dtype)
+    grid = lambda meta: ((M // meta["BLOCK_M"]) * (N // meta["BLOCK_N"]),)
+    _linear_add_kernel[grid](
+        x_2d,
+        weight,
+        r_2d,
+        out,
+        M,
+        N,
+        K,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        r_2d.stride(0),
+        r_2d.stride(1),
+        out.stride(0),
+        out.stride(1),
+    )
+    return out.view(orig_shape)
+
+
+def triton_linear_gelu(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+    """Fused BF16/FP16 Linear + Bias + exact GELU: x [..., K], weight [N, K], bias [N] -> [..., N]."""
+    orig_shape = x.shape
+    K = orig_shape[-1]
+    N = weight.shape[0]
+    x_2d = x.reshape(-1, K).contiguous()
+    M = x_2d.shape[0]
+    out = torch.empty((M, N), device=x.device, dtype=x.dtype)
+    grid = lambda meta: ((M // meta["BLOCK_M"]) * (N // meta["BLOCK_N"]),)
+    _linear_gelu_kernel[grid](
+        x_2d,
+        weight,
+        bias,
+        out,
+        M,
+        N,
+        K,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        out.stride(0),
+        out.stride(1),
+    )
+    return out.view(*orig_shape[:-1], N)
+
+
+def triton_swiglu(x: Tensor, *, gate_first: bool = False) -> Tensor:
+    """Fuses x.chunk(2, dim=-1) + silu(gate) * value."""
+    orig_shape = x.shape
+    H = orig_shape[-1] // 2
+    x_2d = x.reshape(-1, 2 * H).contiguous()
+    M = x_2d.shape[0]
+    out = torch.empty((M, H), device=x.device, dtype=x.dtype)
+    BLOCK_H = triton.next_power_of_2(H)
+    num_warps = 4 if BLOCK_H <= 1024 else 8
+    _swiglu_kernel[(M,)](
+        x_2d,
+        out,
+        x_2d.stride(0),
+        out.stride(0),
+        H=H,
+        BLOCK_H=BLOCK_H,
+        GATE_FIRST=gate_first,
+        num_warps=num_warps,
+    )
+    return out.view(*orig_shape[:-1], H)

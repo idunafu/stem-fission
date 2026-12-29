@@ -154,15 +154,18 @@ class StemSeparator:
         mixture = F.pad(mixture, (padding, padding), mode="reflect")
 
         names = [stem for stems in self.separators for stem in stems]
-        total = torch.zeros(len(names), *mixture.shape)
-        weight = torch.zeros(mixture.shape[-1])
+        accum_device = self.device
+        total = torch.zeros(len(names), *mixture.shape, device=accum_device)
+        weight = torch.zeros(mixture.shape[-1], device=accum_device)
+        mixture_dev = mixture.to(accum_device) if accum_device.type == "cuda" else mixture
         for start in starts:
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
             window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
-            estimates = window * self._separate_chunk(mixture[:, start:end].to(self.device))
-            total[..., start:end] += estimates.cpu()
-            weight[start:end] += window.cpu()
-        return dict(zip(names, (total / weight)[..., padding : padding + samples]))
+            estimates = window * self._separate_chunk(mixture_dev[:, start:end])
+            total[..., start:end] += estimates
+            weight[start:end] += window
+        result = (total / weight)[..., padding : padding + samples].cpu()
+        return dict(zip(names, result))
 
     def _window(self, length: int, first: bool, last: bool) -> Tensor:
         """Weights of a chunk, which fades in and out except at the ends of the song."""

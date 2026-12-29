@@ -7,6 +7,7 @@
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -15,6 +16,7 @@ from torchaudio.functional import melscale_fbanks, resample
 
 from stem_fission import separator
 from stem_fission.rotary import apply_rotary, rotary_embedding
+from stem_fission.triton_kernels import can_use_triton, triton_swiglu
 
 SAMPLE_RATE = 24000
 N_FFT = 1024
@@ -40,15 +42,34 @@ class EncoderConfig:
     loudest_channel: bool = False  # encode the louder channel instead of the mean of both
 
 
+@lru_cache(maxsize=8)
+def _encoder_hann_window(device: torch.device) -> Tensor:
+    return torch.hann_window(N_FFT, device=device)
+
+
+@lru_cache(maxsize=8)
+def _encoder_mel_filters(device: torch.device) -> Tensor:
+    with device:
+        return melscale_fbanks(N_FFT // 2 + 1, 0.0, SAMPLE_RATE / 2, N_MELS, SAMPLE_RATE, "slaney", "slaney")
+
+
+@lru_cache(maxsize=32)
+def _encoder_rotary(steps: int, head_dim: int, device: torch.device) -> Tensor:
+    exponents = torch.linspace(0, math.log2(112), head_dim // 4, device=device)
+    frequencies = torch.pi * 2**exponents
+    step = torch.linspace(-1, 1, steps, device=device)[:, None, None] * frequencies
+    patch = torch.linspace(-1, 1, PATCHES_PER_STEP, device=device)[None, :, None] * frequencies
+    return rotary_embedding(torch.cat(torch.broadcast_tensors(step, patch), dim=-1).flatten(0, 1))
+
+
 def log_mel_spectrogram(audio: Tensor) -> Tensor:
     """Maps mono ``audio`` [batch, samples] at ``SAMPLE_RATE`` to [batch, samples // HOP_LENGTH, N_MELS]."""
     padding = (N_FFT - HOP_LENGTH) // 2
     audio = F.pad(audio, (padding, padding), mode="reflect")
-    window = torch.hann_window(N_FFT, device=audio.device)
+    window = _encoder_hann_window(audio.device)
     spectrum = torch.stft(audio, N_FFT, HOP_LENGTH, window=window, center=False, return_complex=True)
     magnitude = torch.view_as_real(spectrum).square().sum(-1).add(1e-9).sqrt()
-    with audio.device:
-        filters = melscale_fbanks(N_FFT // 2 + 1, 0.0, SAMPLE_RATE / 2, N_MELS, SAMPLE_RATE, "slaney", "slaney")
+    filters = _encoder_mel_filters(audio.device)
     mel = magnitude.transpose(1, 2) @ filters
     return (mel.clamp(min=1e-5).log() - MEL_MEAN) / MEL_STD
 
@@ -72,7 +93,10 @@ class EncoderBlock(nn.Module):
         attended = F.scaled_dot_product_attention(apply_rotary(q, rotary), apply_rotary(k, rotary), v)
         x = x + self.attention_out(attended.transpose(1, 2).flatten(-2))
 
-        gate, value = self.feed_forward_in(self.feed_forward_norm(x)).chunk(2, dim=-1)
+        ff_in = self.feed_forward_in(self.feed_forward_norm(x))
+        if can_use_triton(ff_in):
+            return x + self.feed_forward_out(triton_swiglu(ff_in, gate_first=True))
+        gate, value = ff_in.chunk(2, dim=-1)
         return x + self.feed_forward_out(F.silu(gate) * value)
 
 
@@ -124,11 +148,7 @@ class AudioEncoder(nn.Module):
         Half of each head encodes either axis, at frequencies of 1 to 112 turns over the grid.
         """
         head_dim = self.config.dim // self.config.heads
-        exponents = torch.linspace(0, math.log2(112), head_dim // 4, device=device)
-        frequencies = torch.pi * 2**exponents
-        step = torch.linspace(-1, 1, steps, device=device)[:, None, None] * frequencies
-        patch = torch.linspace(-1, 1, PATCHES_PER_STEP, device=device)[None, :, None] * frequencies
-        return rotary_embedding(torch.cat(torch.broadcast_tensors(step, patch), dim=-1).flatten(0, 1))
+        return _encoder_rotary(steps, head_dim, device)
 
     def _pool(self, x: Tensor) -> Tensor:
         """Averages the channels of each patch down to ``POOLED_DIM`` and joins the patches of a step."""

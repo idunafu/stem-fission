@@ -7,12 +7,28 @@
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from stem_fission.rotary import apply_rotary, rotary_embedding
+from stem_fission.triton_kernels import (
+    can_use_triton,
+    can_use_triton_mm,
+    triton_gated_attn_out,
+    triton_linear_add,
+    triton_linear_gelu,
+    triton_qkv_linear_rope_split,
+    triton_qkv_rope_split,
+    triton_residual_rmsnorm,
+    triton_residual_rmsnorm_add_adapter_transpose,
+    triton_residual_rmsnorm_transpose_rmsnorm,
+    triton_rmsnorm,
+    triton_swiglu,
+)
 
 SAMPLE_RATE = 44100
 CHANNELS = 2
@@ -58,6 +74,16 @@ class SeparatorConfig:
     band_bias: bool = False
 
 
+def _sdpa_with_bias(q: Tensor, k: Tensor, v: Tensor, bias_4d: Tensor) -> Tensor:
+    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+        try:
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                return F.scaled_dot_product_attention(q, k, v, attn_mask=bias_4d)
+        except RuntimeError:
+            pass
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=bias_4d)
+
+
 def rms_norm(dim: int, eps: float = 1e-24) -> nn.RMSNorm:
     return nn.RMSNorm(dim, eps=eps)
 
@@ -75,16 +101,44 @@ class Attention(nn.Module):
         self.value_gain = nn.Parameter(torch.zeros(heads, 1, 1)) if value_gain else None
         self.bias = nn.Parameter(torch.zeros(heads, bias_length, bias_length)) if bias_length else None
 
-    def forward(self, x: Tensor, rotary: Tensor) -> Tensor:
-        x = self.norm(x)
-        q, k, v = self.qkv(x).unflatten(-1, (3, self.heads, HEAD_DIM)).permute(2, 0, 3, 1, 4)
+    def forward(
+        self,
+        x: Tensor,
+        rotary: Tensor,
+        *,
+        pre_normed: Tensor | None = None,
+        cos_sin: tuple[Tensor, Tensor] | None = None,
+        residual: Tensor | None = None,
+    ) -> Tensor:
+        attn_mask = None if self.bias is None else self.bias.unsqueeze(0)
+        if can_use_triton(x) and cos_sin is not None:
+            x_norm = triton_rmsnorm(x, self.norm.weight, self.norm.eps) if pre_normed is None else pre_normed
+            cos, sin = cos_sin
+            if can_use_triton_mm(x_norm, self.qkv.weight):
+                q, k, v = triton_qkv_linear_rope_split(x_norm, self.qkv.weight, cos, sin, self.heads, HEAD_DIM)
+            else:
+                q, k, v = triton_qkv_rope_split(self.qkv(x_norm), cos, sin, self.heads, HEAD_DIM)
+            gate = self.gate(x_norm)
+            if attn_mask is not None:
+                attended = _sdpa_with_bias(q, k, v, attn_mask)
+            else:
+                attended = F.scaled_dot_product_attention(q, k, v)
+            gated = triton_gated_attn_out(attended, gate, v, self.value_gain)
+            if residual is not None and can_use_triton_mm(gated, self.out.weight):
+                return triton_linear_add(gated, self.out.weight, residual)
+            out = self.out(gated)
+            return out if residual is None else residual + out
+
+        x_norm = self.norm(x) if pre_normed is None else pre_normed
+        q, k, v = self.qkv(x_norm).unflatten(-1, (3, self.heads, HEAD_DIM)).permute(2, 0, 3, 1, 4)
         attended = F.scaled_dot_product_attention(
-            apply_rotary(q, rotary), apply_rotary(k, rotary), v, attn_mask=self.bias
+            apply_rotary(q, rotary), apply_rotary(k, rotary), v, attn_mask=attn_mask
         )
         if self.value_gain is not None:
             attended = attended + self.value_gain * v
-        gated = attended.transpose(1, 2) * self.gate(x).sigmoid().unsqueeze(-1)
-        return self.out(gated.flatten(-2))
+        gated = attended.transpose(1, 2) * self.gate(x_norm).sigmoid().unsqueeze(-1)
+        out = self.out(gated.flatten(-2))
+        return out if residual is None else residual + out
 
 
 class GatedConv(nn.Module):
@@ -115,12 +169,46 @@ class TransformerBlock(nn.Module):
         self.feed_forward = nn.Sequential(rms_norm(dim), nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
         self.norm = rms_norm(dim)
 
-    def forward(self, x: Tensor, rotary: Tensor) -> Tensor:
-        x = x + self.attention(x, rotary)
+    def forward(
+        self,
+        x: Tensor,
+        rotary: Tensor,
+        *,
+        pre_normed: Tensor | None = None,
+        cos_sin: tuple[Tensor, Tensor] | None = None,
+        skip_post_norm: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        if can_use_triton(x) and cos_sin is not None:
+            ff_norm, ff_in, _, ff_out = self.feed_forward
+            if can_use_triton_mm(x, self.attention.out.weight):
+                x = self.attention(x, rotary, pre_normed=pre_normed, cos_sin=cos_sin, residual=x)
+                if self.conv is not None:
+                    x = x + self.conv(x)
+                ffn_x = triton_rmsnorm(x, ff_norm.weight, ff_norm.eps)
+            else:
+                attn_out = self.attention(x, rotary, pre_normed=pre_normed, cos_sin=cos_sin)
+                if self.conv is None:
+                    x, ffn_x = triton_residual_rmsnorm(x, attn_out, ff_norm.weight, ff_norm.eps, return_sum=True)
+                else:
+                    x = x + attn_out
+                    x = x + self.conv(x)
+                    ffn_x = triton_rmsnorm(x, ff_norm.weight, ff_norm.eps)
+            if can_use_triton_mm(ffn_x, ff_in.weight):
+                h = triton_linear_gelu(ffn_x, ff_in.weight, ff_in.bias)
+            else:
+                h = F.gelu(ff_in(ffn_x))
+            delta = ff_out(h)
+            if skip_post_norm:
+                return x, delta
+            return triton_residual_rmsnorm(x, delta, self.norm.weight, self.norm.eps, return_sum=False)
+
+        x = x + self.attention(x, rotary, pre_normed=pre_normed)
         if self.conv is not None:
             x = x + self.conv(x)
-        x = x + self.feed_forward(x)
-        return self.norm(x)
+        delta = self.feed_forward(x)
+        if skip_post_norm:
+            return x, delta
+        return self.norm(x + delta)
 
 
 class AxialLayer(nn.Module):
@@ -131,13 +219,65 @@ class AxialLayer(nn.Module):
         self.time = TransformerBlock(config, conv_kernel=config.conv_kernel)
         self.band = TransformerBlock(config, bias_length=config.bands if config.band_bias else 0)
 
-    def forward(self, x: Tensor, time_rotary: Tensor, band_rotary: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        time_rotary: Tensor,
+        band_rotary: Tensor,
+        *,
+        time_cos_sin: tuple[Tensor, Tensor] | None = None,
+        band_cos_sin: tuple[Tensor, Tensor] | None = None,
+    ) -> Tensor:
         """Updates the tokens ``x`` [batch, frames, bands, dim]."""
         batch, frames, bands, _ = x.shape
+        if can_use_triton(x) and time_cos_sin is not None and band_cos_sin is not None:
+            xt = x.transpose(1, 2).flatten(0, 1)
+            xt, dt = self.time(xt, time_rotary, cos_sin=time_cos_sin, skip_post_norm=True)
+            xb, xb_norm = triton_residual_rmsnorm_transpose_rmsnorm(
+                xt, dt, self.time.norm.weight, self.band.attention.norm.weight, batch, bands, frames, self.time.norm.eps
+            )
+            xb = self.band(xb, band_rotary, pre_normed=xb_norm, cos_sin=band_cos_sin)
+            return xb.unflatten(0, (batch, frames))
+
         x = self.time(x.transpose(1, 2).flatten(0, 1), time_rotary)
         x = x.unflatten(0, (batch, bands)).transpose(1, 2)
         x = self.band(x.flatten(0, 1), band_rotary)
         return x.unflatten(0, (batch, frames))
+
+    def _forward_fused(
+        self,
+        xt: Tensor,
+        xt_norm: Tensor | None,
+        batch: int,
+        frames: int,
+        bands: int,
+        time_rotary: Tensor,
+        band_rotary: Tensor,
+        time_cos_sin: tuple[Tensor, Tensor],
+        band_cos_sin: tuple[Tensor, Tensor],
+        adapter_res: Tensor,
+        next_time_norm_weight: Tensor | None,
+        *,
+        transpose_for_next: bool,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Fused Triton path keeping tensors pre-transposed and pre-normalized across adjacent layers."""
+        xt, dt = self.time(xt, time_rotary, pre_normed=xt_norm, cos_sin=time_cos_sin, skip_post_norm=True)
+        xb, xb_norm = triton_residual_rmsnorm_transpose_rmsnorm(
+            xt, dt, self.time.norm.weight, self.band.attention.norm.weight, batch, bands, frames, self.time.norm.eps
+        )
+        xb, db = self.band(xb, band_rotary, pre_normed=xb_norm, cos_sin=band_cos_sin, skip_post_norm=True)
+        return triton_residual_rmsnorm_add_adapter_transpose(
+            xb,
+            db,
+            self.band.norm.weight,
+            adapter_res,
+            next_time_norm_weight,
+            batch,
+            frames,
+            bands,
+            self.band.norm.eps,
+            do_transpose=transpose_for_next,
+        )
 
 
 class Downsample(nn.Module):
@@ -187,11 +327,17 @@ class SpectralAttention(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         """Maps ``x`` [batch, frames, keys, dim] to [batch, frames, queries, dim]."""
         batch, frames, _, _ = x.shape
-        key_value = self.key_value(self.norm(x)).flatten(0, 1).unflatten(-1, (self.heads, 2, -1))
+        use_triton = can_use_triton(x)
+        x_norm = triton_rmsnorm(x, self.norm.weight, self.norm.eps) if use_triton else self.norm(x)
+        key_value = self.key_value(x_norm).flatten(0, 1).unflatten(-1, (self.heads, 2, -1))
         k, v = key_value.permute(3, 0, 2, 1, 4)
         q = self.queries.expand(batch * frames, -1, -1, -1)
-        x = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias)
+        x = _sdpa_with_bias(q, k, v, self.bias.unsqueeze(0))
         x = self.out(x.transpose(1, 2).flatten(-2)).unflatten(0, (batch, frames))
+
+        if use_triton:
+            ff_normed = triton_rmsnorm(x, self.feed_forward_norm.weight, self.feed_forward_norm.eps)
+            return x + self.feed_forward_out(triton_swiglu(self.feed_forward_in(ff_normed), gate_first=False))
 
         value, gate = self.feed_forward_in(self.feed_forward_norm(x)).chunk(2, dim=-1)
         return x + self.feed_forward_out(value * F.silu(gate))
@@ -296,7 +442,7 @@ class Separator(nn.Module):
     def _estimate(self, sources: Tensor, residuals: list[Tensor], embedding: Tensor | None = None) -> Tensor:
         """Masks ``sources`` [batch, inputs, channels, samples] into [batch, outputs, channels, samples]."""
         batch, inputs, channels, samples = sources.shape
-        window = torch.hann_window(N_FFT, device=sources.device)
+        window = _hann_window(N_FFT, sources.device)
         spectrum = torch.stft(sources.flatten(0, 2), N_FFT, HOP_LENGTH, window=window, return_complex=True)
         spectrum = spectrum.transpose(1, 2).unflatten(0, (batch, inputs, channels))
 
@@ -316,18 +462,64 @@ class Separator(nn.Module):
             x = x + embedding
         x = _add_residual(x, residuals[0])
         band_rotary = _rotary(self.config.bands, x.device)
+        use_triton = can_use_triton(x) and not any(
+            bool(layer._forward_pre_hooks) or bool(layer._forward_hooks) for layer in self.layers
+        )
+        band_cos_sin = _rotary_cos_sin(self.config.bands, x.device) if use_triton else None
         skips: list[Tensor] = []
         stride = 1
-        for layer, next_stride, residual in zip(self.layers, self.config.strides, residuals[1:]):
+        n_layers = len(self.layers)
+        # When fused across same-stride layers, xt holds [B*bands, frames, dim] and xt_norm is pre-normalized.
+        xt: Tensor | None = None
+        xt_norm: Tensor | None = None
+        for idx, (layer, next_stride, residual) in enumerate(zip(self.layers, self.config.strides, residuals[1:])):
             if next_stride > stride:
                 skips.append(x)
                 x = self.downsample[len(skips) - 1](x)
+                xt = None
+                xt_norm = None
             elif next_stride < stride:
                 skip = skips.pop()
                 x = self.upsample[len(skips)](x, skip)
+                xt = None
+                xt_norm = None
             stride = next_stride
-            x = layer(x, _rotary(x.shape[1], x.device), band_rotary)
-            x = _add_residual(x, residual)
+
+            if use_triton:
+                if xt is None:
+                    batch, frames, bands, _ = x.shape
+                    xt = x.transpose(1, 2).flatten(0, 1)
+                    xt_norm = None
+                else:
+                    batch = spectrum.shape[0]
+                    bands = self.config.bands
+                    frames = xt.shape[1]
+                same_stride_next = (idx + 1 < n_layers) and (self.config.strides[idx + 1] == stride)
+                next_w = self.layers[idx + 1].time.attention.norm.weight if same_stride_next else None
+                time_rot = _rotary(frames, x.device)
+                time_cs = _rotary_cos_sin(frames, x.device)
+                out, out_norm = layer._forward_fused(
+                    xt,
+                    xt_norm,
+                    batch,
+                    frames,
+                    bands,
+                    time_rot,
+                    band_rotary,
+                    time_cs,
+                    band_cos_sin,
+                    residual,
+                    next_w,
+                    transpose_for_next=same_stride_next,
+                )
+                if same_stride_next:
+                    xt, xt_norm = out, out_norm
+                else:
+                    x = out
+                    xt, xt_norm = None, None
+            else:
+                x = layer(x, _rotary(x.shape[1], x.device), band_rotary)
+                x = _add_residual(x, residual)
         return self.decoder(x)
 
 
@@ -336,6 +528,18 @@ def _add_residual(x: Tensor, residual: Tensor) -> Tensor:
     return x + F.pad(residual, (0, 0, 0, 0, 0, x.shape[1] - residual.shape[1]))
 
 
+@lru_cache(maxsize=16)
+def _hann_window(n_fft: int, device: torch.device) -> Tensor:
+    return torch.hann_window(n_fft, device=device)
+
+
+@lru_cache(maxsize=32)
 def _rotary(length: int, device: torch.device) -> Tensor:
     frequencies = 10000 ** (-torch.arange(0, HEAD_DIM, 2, device=device) / HEAD_DIM)
     return rotary_embedding(torch.outer(torch.arange(length, device=device), frequencies))
+
+
+@lru_cache(maxsize=32)
+def _rotary_cos_sin(length: int, device: torch.device) -> tuple[Tensor, Tensor]:
+    rot = _rotary(length, device)
+    return rot.real.contiguous(), rot.imag.contiguous()
