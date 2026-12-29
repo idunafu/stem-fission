@@ -19,6 +19,7 @@ from stem_fission.triton_kernels import (
     can_use_row_complete_mm,
     can_use_triton,
     can_use_triton_mm,
+    triton_flash_attn_gated_out,
     triton_gated_attn_out,
     triton_linear_add,
     triton_linear_gelu,
@@ -131,11 +132,14 @@ class Attention(nn.Module):
             else:
                 q, k, v = triton_qkv_rope_split(self.qkv(x_norm), cos, sin, self.heads, HEAD_DIM)
                 gate = self.gate(x_norm)
-            if attn_mask is not None:
-                attended = _sdpa_with_bias(q, k, v, attn_mask)
+            if q.dtype in (torch.bfloat16, torch.float16) and HEAD_DIM == 64:
+                gated = triton_flash_attn_gated_out(q, k, v, gate, self.value_gain, self.bias)
             else:
-                attended = F.scaled_dot_product_attention(q, k, v)
-            gated = triton_gated_attn_out(attended, gate, v, self.value_gain)
+                if attn_mask is not None:
+                    attended = _sdpa_with_bias(q, k, v, attn_mask)
+                else:
+                    attended = F.scaled_dot_product_attention(q, k, v)
+                gated = triton_gated_attn_out(attended, gate, v, self.value_gain)
             if residual is not None and post_rms_norm is not None and can_use_row_complete_mm(gated, self.out.weight):
                 return triton_row_complete_linear_add_rmsnorm(
                     gated, self.out.weight, residual, post_rms_norm.weight, post_rms_norm.eps

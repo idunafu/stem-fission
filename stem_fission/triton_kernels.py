@@ -5,6 +5,8 @@
 
 """Custom lossless Triton kernels for CUDA inference."""
 
+import math
+
 import torch
 from torch import Tensor
 
@@ -1243,6 +1245,262 @@ if HAS_TRITON:
             yn = (yf * rstd2[:, None] * next_w[None, :]).to(out_norm_ptr.dtype.element_ty)
             tl.store(out_norm_ptr + out_row[:, None] * D + offs_n[None, :], yn)
 
+    def _tma_fa_pre_hook(nargs):
+        nargs["q_desc"].block_shape = [1, 1, nargs["BLOCK_M"], nargs["HEAD_DIM"]]
+        nargs["k_desc"].block_shape = [1, 1, nargs["BLOCK_N"], nargs["HEAD_DIM"]]
+        nargs["v_desc"].block_shape = [1, 1, nargs["BLOCK_N"], nargs["HEAD_DIM"]]
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_stages=3, num_warps=4, pre_hook=_tma_fa_pre_hook),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_stages=3, num_warps=4, pre_hook=_tma_fa_pre_hook),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_stages=2, num_warps=4, pre_hook=_tma_fa_pre_hook),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_stages=3, num_warps=8, pre_hook=_tma_fa_pre_hook),
+        ],
+        key=["S", "HAS_VALUE_GAIN", "HAS_BIAS"],
+    )
+    @triton.jit
+    def _tma_flash_attn_gated_out_kernel(
+        q_desc,
+        k_desc,
+        v_desc,
+        v_ptr,
+        gate_ptr,
+        vgain_ptr,
+        bias_ptr,
+        out_ptr,
+        S,
+        stride_vb,
+        stride_vh,
+        stride_vs,
+        stride_gb,
+        stride_gs,
+        stride_bh,
+        stride_bq,
+        stride_ob,
+        stride_os,
+        HEAD_DIM: tl.constexpr,
+        SM_SCALE_LOG2: tl.constexpr,
+        LOG2E: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HAS_VALUE_GAIN: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+    ):
+        """Blackwell/Hopper TMA FlashAttention + optional ValueGain/Bias + Sigmoid Gate + [B, S, H*D] transpose."""
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_b = tl.program_id(2)
+
+        m0 = pid_m * BLOCK_M
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, HEAD_DIM)
+        mask_m = offs_m < S
+
+        q = q_desc.load([pid_b, pid_h, m0, 0]).reshape(BLOCK_M, HEAD_DIM)
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+        offs_n_base = tl.arange(0, BLOCK_N)
+        if HAS_BIAS:
+            b_base = bias_ptr + pid_h * stride_bh
+
+        full_end = (S // BLOCK_N) * BLOCK_N
+        for start_n in range(0, full_end, BLOCK_N):
+            k = k_desc.load([pid_b, pid_h, start_n, 0]).reshape(BLOCK_N, HEAD_DIM)
+            qk = tl.dot(q, tl.trans(k))
+            if HAS_BIAS:
+                offs_n = start_n + offs_n_base
+                bias = tl.load(
+                    b_base + offs_m[:, None] * stride_bq + offs_n[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                qk = qk * SM_SCALE_LOG2 + bias * LOG2E
+            else:
+                qk = qk * SM_SCALE_LOG2
+            m_ij = tl.maximum(m_i, tl.max(qk, 1))
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_ij = tl.sum(p, 1)
+            alpha = tl.math.exp2(m_i - m_ij)
+            acc = acc * alpha[:, None]
+            v = v_desc.load([pid_b, pid_h, start_n, 0]).reshape(BLOCK_N, HEAD_DIM)
+            acc = tl.dot(p.to(v.dtype), v, acc)
+            l_i = l_i * alpha + l_ij
+            m_i = m_ij
+
+        if full_end < S:
+            offs_n = full_end + offs_n_base
+            mask_n = offs_n < S
+            k = k_desc.load([pid_b, pid_h, full_end, 0]).reshape(BLOCK_N, HEAD_DIM)
+            qk = tl.dot(q, tl.trans(k))
+            if HAS_BIAS:
+                bias = tl.load(
+                    b_base + offs_m[:, None] * stride_bq + offs_n[None, :],
+                    mask=mask_m[:, None] & mask_n[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                qk = qk * SM_SCALE_LOG2 + bias * LOG2E
+            else:
+                qk = qk * SM_SCALE_LOG2
+            qk = tl.where(mask_n[None, :], qk, -float("inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, 1))
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_ij = tl.sum(p, 1)
+            alpha = tl.math.exp2(m_i - m_ij)
+            acc = acc * alpha[:, None]
+            v = v_desc.load([pid_b, pid_h, full_end, 0]).reshape(BLOCK_N, HEAD_DIM)
+            acc = tl.dot(p.to(v.dtype), v, acc)
+            l_i = l_i * alpha + l_ij
+            m_i = m_ij
+
+        acc = acc / l_i[:, None]
+        if HAS_VALUE_GAIN:
+            v_self = tl.load(
+                v_ptr + pid_b * stride_vb + pid_h * stride_vh + offs_m[:, None] * stride_vs + offs_d[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            vg = tl.load(vgain_ptr + pid_h).to(tl.float32)
+            acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + vg * v_self
+
+        g_raw = tl.load(gate_ptr + pid_b * stride_gb + offs_m * stride_gs + pid_h, mask=mask_m, other=0.0).to(
+            tl.float32
+        )
+        g = tl.sigmoid(g_raw).to(out_ptr.dtype.element_ty).to(tl.float32)
+        out = (acc.to(out_ptr.dtype.element_ty).to(tl.float32) * g[:, None]).to(out_ptr.dtype.element_ty)
+        tl.store(
+            out_ptr + pid_b * stride_ob + offs_m[:, None] * stride_os + (pid_h * HEAD_DIM + offs_d[None, :]),
+            out,
+            mask=mask_m[:, None],
+        )
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_stages=2, num_warps=4),
+        ],
+        key=["S", "HAS_VALUE_GAIN", "HAS_BIAS"],
+    )
+    @triton.jit
+    def _flash_attn_gated_out_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        gate_ptr,
+        vgain_ptr,
+        bias_ptr,
+        out_ptr,
+        S,
+        stride_qb,
+        stride_qh,
+        stride_qs,
+        stride_gb,
+        stride_gs,
+        stride_bh,
+        stride_bq,
+        stride_ob,
+        stride_os,
+        HEAD_DIM: tl.constexpr,
+        SM_SCALE_LOG2: tl.constexpr,
+        LOG2E: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HAS_VALUE_GAIN: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+    ):
+        """Fused FlashAttention + optional ValueGain/Bias + Sigmoid Gate + [B, S, H*D] transpose (non-TMA fallback)."""
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_b = tl.program_id(2)
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, HEAD_DIM)
+        mask_m = offs_m < S
+
+        q_base = q_ptr + pid_b * stride_qb + pid_h * stride_qh
+        k_base = k_ptr + pid_b * stride_qb + pid_h * stride_qh
+        v_base = v_ptr + pid_b * stride_qb + pid_h * stride_qh
+
+        q = tl.load(q_base + offs_m[:, None] * stride_qs + offs_d[None, :], mask=mask_m[:, None], other=0.0)
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+        offs_n_base = tl.arange(0, BLOCK_N)
+        if HAS_BIAS:
+            b_base = bias_ptr + pid_h * stride_bh
+
+        full_end = (S // BLOCK_N) * BLOCK_N
+        for start_n in range(0, full_end, BLOCK_N):
+            offs_n = start_n + offs_n_base
+            k = tl.load(k_base + offs_n[:, None] * stride_qs + offs_d[None, :])
+            qk = tl.dot(q, tl.trans(k))
+            if HAS_BIAS:
+                bias = tl.load(
+                    b_base + offs_m[:, None] * stride_bq + offs_n[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                qk = qk * SM_SCALE_LOG2 + bias * LOG2E
+            else:
+                qk = qk * SM_SCALE_LOG2
+            m_ij = tl.maximum(m_i, tl.max(qk, 1))
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_ij = tl.sum(p, 1)
+            alpha = tl.math.exp2(m_i - m_ij)
+            acc = acc * alpha[:, None]
+            v = tl.load(v_base + offs_n[:, None] * stride_qs + offs_d[None, :])
+            acc = tl.dot(p.to(v.dtype), v, acc)
+            l_i = l_i * alpha + l_ij
+            m_i = m_ij
+
+        if full_end < S:
+            offs_n = full_end + offs_n_base
+            mask_n = offs_n < S
+            k = tl.load(k_base + offs_n[:, None] * stride_qs + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+            qk = tl.dot(q, tl.trans(k))
+            if HAS_BIAS:
+                bias = tl.load(
+                    b_base + offs_m[:, None] * stride_bq + offs_n[None, :],
+                    mask=mask_m[:, None] & mask_n[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                qk = qk * SM_SCALE_LOG2 + bias * LOG2E
+            else:
+                qk = qk * SM_SCALE_LOG2
+            qk = tl.where(mask_n[None, :], qk, -float("inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, 1))
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_ij = tl.sum(p, 1)
+            alpha = tl.math.exp2(m_i - m_ij)
+            acc = acc * alpha[:, None]
+            v = tl.load(v_base + offs_n[:, None] * stride_qs + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+            acc = tl.dot(p.to(v.dtype), v, acc)
+            l_i = l_i * alpha + l_ij
+            m_i = m_ij
+
+        acc = acc / l_i[:, None]
+        if HAS_VALUE_GAIN:
+            v_self = tl.load(v_base + offs_m[:, None] * stride_qs + offs_d[None, :], mask=mask_m[:, None], other=0.0).to(
+                tl.float32
+            )
+            vg = tl.load(vgain_ptr + pid_h).to(tl.float32)
+            acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + vg * v_self
+
+        g_raw = tl.load(gate_ptr + pid_b * stride_gb + offs_m * stride_gs + pid_h, mask=mask_m, other=0.0).to(
+            tl.float32
+        )
+        g = tl.sigmoid(g_raw).to(out_ptr.dtype.element_ty).to(tl.float32)
+        out = (acc.to(out_ptr.dtype.element_ty).to(tl.float32) * g[:, None]).to(out_ptr.dtype.element_ty)
+        tl.store(
+            out_ptr + pid_b * stride_ob + offs_m[:, None] * stride_os + (pid_h * HEAD_DIM + offs_d[None, :]),
+            out,
+            mask=mask_m[:, None],
+        )
+
     @triton.jit
     def _swiglu_kernel(
         x_ptr,
@@ -1434,6 +1692,85 @@ def triton_qkv_rope_split(
         num_warps=4,
     )
     return q, k, v
+
+
+def triton_flash_attn_gated_out(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    gate: Tensor,
+    value_gain: Tensor | None = None,
+    bias: Tensor | None = None,
+) -> Tensor:
+    """Fused FlashAttention + optional ValueGain/Bias + Sigmoid Gate + [B, S, H*D] transpose."""
+    B, H, S, D = q.shape
+    q_c = q.contiguous()
+    k_c = k.contiguous()
+    v_c = v.contiguous()
+    gate_c = gate.contiguous()
+    out = torch.empty((B, S, H * D), device=q.device, dtype=q.dtype)
+    has_vg = value_gain is not None
+    has_bias = bias is not None
+    vg_c = value_gain.contiguous().view(-1) if has_vg else gate_c
+    b_c = bias.contiguous() if has_bias else gate_c
+    log2e = 1.4426950408889634
+    sm_scale_log2 = (1.0 / math.sqrt(D)) * log2e
+    grid = lambda meta: (triton.cdiv(S, meta["BLOCK_M"]), H, B)
+    if can_use_tma(q_c) and S >= 64:
+        qd = TensorDescriptor.from_tensor(q_c, [1, 1, 64, D])
+        kd = TensorDescriptor.from_tensor(k_c, [1, 1, 64, D])
+        vd = TensorDescriptor.from_tensor(v_c, [1, 1, 64, D])
+        _tma_flash_attn_gated_out_kernel[grid](
+            qd,
+            kd,
+            vd,
+            v_c,
+            gate_c,
+            vg_c,
+            b_c,
+            out,
+            S,
+            v_c.stride(0),
+            v_c.stride(1),
+            v_c.stride(2),
+            gate_c.stride(0),
+            gate_c.stride(1),
+            b_c.stride(0) if has_bias else 0,
+            b_c.stride(1) if has_bias else 0,
+            out.stride(0),
+            out.stride(1),
+            HEAD_DIM=D,
+            SM_SCALE_LOG2=sm_scale_log2,
+            LOG2E=log2e,
+            HAS_VALUE_GAIN=has_vg,
+            HAS_BIAS=has_bias,
+        )
+        return out
+    _flash_attn_gated_out_kernel[grid](
+        q_c,
+        k_c,
+        v_c,
+        gate_c,
+        vg_c,
+        b_c,
+        out,
+        S,
+        q_c.stride(0),
+        q_c.stride(1),
+        q_c.stride(2),
+        gate_c.stride(0),
+        gate_c.stride(1),
+        b_c.stride(0) if has_bias else 0,
+        b_c.stride(1) if has_bias else 0,
+        out.stride(0),
+        out.stride(1),
+        HEAD_DIM=D,
+        SM_SCALE_LOG2=sm_scale_log2,
+        LOG2E=log2e,
+        HAS_VALUE_GAIN=has_vg,
+        HAS_BIAS=has_bias,
+    )
+    return out
 
 
 def triton_gated_attn_out(

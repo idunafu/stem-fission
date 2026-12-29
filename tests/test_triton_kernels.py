@@ -59,6 +59,13 @@ class TritonKernelsTest(unittest.TestCase):
         g_ref = ((att + vg * v_tri).transpose(1, 2) * gate.sigmoid().unsqueeze(-1)).flatten(-2)
         torch.testing.assert_close(g_tri, g_ref, rtol=2e-2, atol=2e-2)
 
+        # Fused FlashAttention + ValueGain + Bias + Sigmoid Gate + Transpose
+        bias_fa = torch.randn(H, F_DIM, F_DIM, device=device, dtype=dtype) * 0.1
+        fa_tri = tk.triton_flash_attn_gated_out(q_tri, k_tri, v_tri, gate, vg, bias_fa)
+        fa_att_ref = F.scaled_dot_product_attention(q_tri, k_tri, v_tri, attn_mask=bias_fa.unsqueeze(0))
+        fa_ref = ((fa_att_ref + vg * v_tri).transpose(1, 2) * gate.sigmoid().unsqueeze(-1)).flatten(-2)
+        torch.testing.assert_close(fa_tri, fa_ref, rtol=2e-2, atol=2e-2)
+
         # Fused Linear + GELU
         w_ff = torch.randn(4 * D, D, device=device, dtype=dtype) * 0.02
         b_ff = torch.randn(4 * D, device=device, dtype=dtype) * 0.02
