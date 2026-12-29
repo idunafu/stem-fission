@@ -87,6 +87,8 @@ class StemSeparator:
             raise ValueError(f"{model} separates {', '.join(spec.stems)}, not {', '.join(sorted(unknown))}")
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         dtype = dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
+        if device.type == "cuda":
+            torch.backends.cudnn.benchmark = True
 
         load = partial(load_pretrained, device=device, dtype=dtype, weights_dir=weights_dir)
         encoder = load(AudioEncoder, spec.encoder, spec.encoder_weights)

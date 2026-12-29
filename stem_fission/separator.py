@@ -423,9 +423,18 @@ class SpectralEncoder(nn.Module):
 
     def forward(self, spectrum: Tensor) -> Tensor:
         """Maps ``spectrum`` [batch, channels, frames, freqs] to [batch, frames, bands, dim]."""
-        x = self.norm_in(self.conv_in(spectrum).permute(0, 2, 3, 1))
+        use_cl = spectrum.is_cuda and spectrum.dtype in (torch.bfloat16, torch.float16)
+        if use_cl:
+            if not self.conv_in.weight.is_contiguous(memory_format=torch.channels_last):
+                self.conv_in.weight.data = self.conv_in.weight.data.to(memory_format=torch.channels_last)
+                self.conv_out.weight.data = self.conv_out.weight.data.to(memory_format=torch.channels_last)
+            spectrum = spectrum.to(memory_format=torch.channels_last)
+        use_triton = can_use_triton(spectrum)
+        h = self.conv_in(spectrum).permute(0, 2, 3, 1)
+        x = triton_rmsnorm(h, self.norm_in.weight, self.norm_in.eps) if use_triton else self.norm_in(h)
         x = self.attention(x).permute(0, 3, 1, 2)
-        return self.norm_out(self.conv_out(x).permute(0, 2, 3, 1))
+        h_out = self.conv_out(x).permute(0, 2, 3, 1)
+        return triton_rmsnorm(h_out, self.norm_out.weight, self.norm_out.eps) if use_triton else self.norm_out(h_out)
 
 
 class SpectralDecoder(nn.Module):
@@ -440,6 +449,10 @@ class SpectralDecoder(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         """Maps ``x`` [batch, frames, bands, dim] to [batch, channels, frames, freqs]."""
+        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            if not self.conv_in.weight.is_contiguous(memory_format=torch.channels_last):
+                self.conv_in.weight.data = self.conv_in.weight.data.to(memory_format=torch.channels_last)
+                self.conv_out.weight.data = self.conv_out.weight.data.to(memory_format=torch.channels_last)
         x = self.conv_in(x.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         return self.conv_out(self.attention(x).permute(0, 3, 1, 2))
 
